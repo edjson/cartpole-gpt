@@ -1,0 +1,3 @@
+# The rig PC only runs controller.py with the ONNX backend (no torch).
+numpy
+onnxruntime

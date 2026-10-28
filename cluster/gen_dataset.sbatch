@@ -1,0 +1,20 @@
+#!/bin/bash
+#SBATCH --job-name=cartpole_gen
+#SBATCH --partition=gpu
+#SBATCH --gres=gpu:a100:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --time=1-00:00:00
+#SBATCH --output=gen_dataset_%j.log
+
+# The checkpoint's dataset: 6400 files x 3000 trajectories x 560 steps at 25 ms,
+# energy + LQR expert (bit-exact with the old generator), ID and OOD test sets
+# with zero-dynamics prefixes 1/5/10/25/50.  About 6.5 s per file on an RTX
+# 5060 Ti (faster on an A100): roughly 10 hours, 258 GB of float32 .npz.
+# A 5 % pilot:  --n-train 320        (about 35 minutes)
+# Smoke test:   --smoke              (seconds)
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate icl_ebonye_pendulum
+cd "${REPO:-$HOME/cartpole-gpt}" || exit 1
+python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+python expert.py --out "${DATA:-$HOME/data/cartpole_lqr}" --expert lqr --n-train "${N_TRAIN:-6400}" --seed 42 --device cuda

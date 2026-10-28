@@ -1,0 +1,20 @@
+.venv/
+.venv_*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+runs/
+*.csv
+!tests/**/*.csv
+rig/ref.csv
+rig/*.so
+rig/*.mexw64
+rig/slprj/
+rig/onnxruntime/
+# 42 MB build artifact; regenerate with rig/export_onnx.py
+rig/cartpole_transformer.onnx
+# checkpoints are above GitHub's 100 MB file limit: they ship as release assets
+# (gh release download checkpoint-216696 -D models/44fa9c62_step216696/)
+models/*/*.pt
+rig/third_party/

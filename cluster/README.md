@@ -1,0 +1,24 @@
+# Running on the cluster
+
+Two Slurm scripts, written for Pinnacles (the same partition and env name the
+old `gen_dataset.sh` / `train.sh` used).  Set `REPO`, `DATA`, `OUT` to taste.
+
+```bash
+conda env create -f environment.yml          # once; or: pip install -r requirements.txt into any env
+sbatch cluster/gen_dataset.sbatch            # full dataset (N_TRAIN=320 for a pilot)
+sbatch cluster/train.sbatch                  # when the data is there
+# after a time limit:
+RESUME=$OUT/state.pt OUT=$OUT sbatch cluster/train.sbatch
+```
+
+When the run is done, bring back one checkpoint and its `config.yaml`:
+
+```bash
+scp cluster:$OUT/checkpoint_epoch1_step300000.pt cluster:$OUT/config.yaml models/<run>/
+python eval.py --checkpoint models/<run>/                      # 16 ICs, angle criterion
+python eval.py --checkpoint models/<run>/ --criterion strict   # the old harness
+python rig/export_onnx.py --checkpoint models/<run>/checkpoint_epoch1_step300000.pt
+```
+
+`train.py --max-steps N` is for smoke runs only: it schedules the cosine over N
+steps.  The real run takes its schedule length from the dataset size.

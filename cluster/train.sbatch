@@ -1,0 +1,24 @@
+#!/bin/bash
+#SBATCH --job-name=cartpole_train
+#SBATCH --partition=gpu
+#SBATCH --gres=gpu:a100:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --time=3-00:00:00
+#SBATCH --output=train_%j.log
+
+# The checkpoint's recipe: 1 epoch over the dataset, 64 windows of 120 steps per
+# step, AdamW 1e-4 / wd 1e-4, cosine with 1 % warmup, grad clip 1, checkpoints
+# every 200 steps before step 5000 then every 1000.  300,000 steps for the full
+# dataset: about 46 hours at 0.55 s/step on an RTX 5060 Ti, less on an A100.
+# Resume after a time limit:  --resume $OUT/state.pt   (appended through RESUME).
+# Several GPUs: torchrun --standalone --nproc_per_node=N train.py ... (the
+# batch is global and is split across ranks).
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate icl_ebonye_pendulum
+cd "${REPO:-$HOME/cartpole-gpt}" || exit 1
+export WANDB_MODE=${WANDB_MODE:-offline}
+python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+OUT="${OUT:-$HOME/runs/cartpole_$(date +%Y%m%d_%H%M)}"
+torchrun --standalone --nproc_per_node=1 train.py --data "${DATA:-$HOME/data/cartpole_lqr}" --out "$OUT" \
+    --epochs 1 --batch 64 --lr 1e-4 --window 120 --save-every 200 --keep-every 1000 ${RESUME:+--resume "$RESUME"}

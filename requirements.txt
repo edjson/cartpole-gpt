@@ -1,0 +1,15 @@
+# pip install -r requirements.txt   (use a venv; torch index for CUDA 12.8+ below)
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch>=2.7
+transformers>=4.48
+numpy
+scipy
+pyyaml
+tqdm
+pandas
+matplotlib
+onnx
+onnxruntime
+onnxscript
+crocoddyl>=3.2
+pytest

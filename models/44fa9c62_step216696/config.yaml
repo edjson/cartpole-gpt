@@ -1,0 +1,58 @@
+config: conf/_XandYtest_cartpole_ebonye.yaml
+dataset_filesfolder: ./dataset_cartpole
+dataset_logger_textfile: dataset_logger_train.txt
+dataset_test_logger_textfile: dataset_test_logger.txt
+dataset_test_outofdistr_logger_textfile: dataset_test_outofdistr_logger.txt
+finetune_from: null
+inherit:
+- /data/etran52/transformer_control/conf/models/standard.yaml
+- /data/etran52/transformer_control/conf/wandb.yaml
+local_rank: 0
+loss: mean_squared_error
+model:
+  family: gpt2
+  n_dims: 5
+  n_embd: 256
+  n_head: 8
+  n_layer: 12
+  n_positions: 1024
+model_logger_textfile: testing.txt
+out_dir: ./models/cartpole_cos_sin_theta/44fa9c62-d298-4572-baf0-6d272aab0120
+pickle_folder: picklefolder
+pickle_folder_test: picklefolder_test_indistr
+pickle_folder_test_outofdistr: picklefolder_test_outofdistr
+test_run: false
+training:
+  batch_size: 3000
+  curriculum:
+    dims:
+      end: 2
+      inc: 1
+      interval: 200000000000
+      start: 2
+    points:
+      end: 1000
+      inc: 1
+      interval: 2000000000000
+      start: 560
+  data: gaussian
+  epochs: 1
+  keep_every_steps: 200
+  learning_rate: 0.0001
+  num_tasks: null
+  num_training_examples: null
+  resume_id: null
+  save_every_steps: 200
+  task: linear_regression
+  task_kwargs: {}
+  test_pendulums: 1
+  test_pendulums_outofdistr: 1
+  train_steps: 6400
+use_chunk: 6400
+wandb:
+  entity: ediworkdev-university-of-california-merced
+  log_every_steps: 100
+  name: new cartpole RoPE with lqr noise, added time embeddings, control, state, switch
+    head, distance to goal embedding, cos_sin theta
+  notes: ''
+  project: test

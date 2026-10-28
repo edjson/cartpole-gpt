@@ -1,0 +1,25 @@
+# conda env for cartpole-gpt.  Same name as the old repo's env so the README
+# commands do not change.  Everything is pip-installed inside it; the torch
+# wheel index is chosen for CUDA 12.8+ (RTX 50xx needs sm_120 support, i.e.
+# torch >= 2.7).  For a CPU-only machine (the rig PC) see requirements-rig.txt.
+name: icl_ebonye_pendulum
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch>=2.7
+      - transformers>=4.48
+      - numpy
+      - scipy
+      - pyyaml
+      - tqdm
+      - pandas
+      - matplotlib
+      - onnx
+      - onnxruntime
+      - onnxscript
+      - crocoddyl>=3.2
+      - pytest
