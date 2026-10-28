@@ -6,6 +6,7 @@
 #SBATCH --mem=48G
 #SBATCH --time=3-00:00:00
 #SBATCH --output=train_%j.log
+# Usage: CONDA_ENV=cartpole-gpt DATA=/data/$USER/cartpole_lqr OUT=/data/$USER/runs/cartpole_1 sbatch cluster/train.sbatch
 
 # The checkpoint's recipe: 1 epoch over the dataset, 64 windows of 120 steps per
 # step, AdamW 1e-4 / wd 1e-4, cosine with 1 % warmup, grad clip 1, checkpoints
@@ -14,8 +15,8 @@
 # Resume after a time limit:  --resume $OUT/state.pt   (appended through RESUME).
 # Several GPUs: torchrun --standalone --nproc_per_node=N train.py ... (the
 # batch is global and is split across ranks).
-source ~/miniconda3/etc/profile.d/conda.sh
-conda activate icl_ebonye_pendulum
+eval "$(conda shell.bash hook)"
+conda activate "${CONDA_ENV:-cartpole-gpt}"
 cd "${REPO:-$HOME/cartpole-gpt}" || exit 1
 export WANDB_MODE=${WANDB_MODE:-offline}
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
