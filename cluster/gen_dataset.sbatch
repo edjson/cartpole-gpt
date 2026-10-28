@@ -16,6 +16,6 @@
 # Smoke test:   --smoke              (seconds)
 eval "$(conda shell.bash hook)"
 conda activate "${CONDA_ENV:-cartpole-gpt}"
-cd "${REPO:-$HOME/cartpole-gpt}" || exit 1
+cd "${REPO:-$SLURM_SUBMIT_DIR}" || exit 1    # submit from the repo root, or set REPO
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
 python expert.py --out "${DATA:-$HOME/data/cartpole_lqr}" --expert lqr --n-train "${N_TRAIN:-6400}" --seed 42 --device cuda
