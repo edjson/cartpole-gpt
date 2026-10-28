@@ -6,7 +6,8 @@ old `gen_dataset.sh` / `train.sh` used).  Set `REPO`, `DATA`, `OUT` to taste.
 ```bash
 conda env create -f environment.yml -n cartpole-gpt      # once (about 10 minutes); the env name is free
 export CONDA_ENV=cartpole-gpt DATA=/data/$USER/cartpole_lqr      # keep the 258 GB dataset off $HOME
-sbatch cluster/gen_dataset.sbatch                        # full dataset (N_TRAIN=320 for a 5 % pilot)
+sbatch cluster/gen_dataset_cpu.sbatch                    # full dataset on CPU, about 5 h (N_TRAIN=320 for a 5 % pilot)
+# or: sbatch cluster/gen_dataset.sbatch                  # the same on a GPU node (not faster, 6.5 s vs 2.7 s per file)
 OUT=/data/$USER/runs/cartpole_1 sbatch cluster/train.sbatch      # when the data is there
 # after a time limit:
 RESUME=$OUT/state.pt OUT=$OUT sbatch cluster/train.sbatch
