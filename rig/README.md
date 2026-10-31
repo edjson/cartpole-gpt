@@ -154,7 +154,7 @@ what it set; the expected values with the medium pendulum and `NO_LOAD`:
 | `CTRL_TS` | 0.025 s | controller period = the data's dt; the base step 0.0025 s divides it |
 | `U_LIMIT` | 50 N | the controller's own clamp (`U_CLIP` in `ort_ctrl.c`), for the record |
 | `F_TO_V` | 0.5792 V/N | `Rm*r_mp/(eta_g*Kg*eta_m*Kt)` = 1/`plant.FORCE_PER_VOLT` |
-| `KV_COMP` | 4.486 V/(m/s) | `Kg*Km/r_mp`, back-EMF only = `plant.KV_BEMF*F_TO_V`; `+ Beq*F_TO_V` (6.98) would also cancel the cart friction the data does not have: measure before using it |
+| `KV_COMP` | 6.977 V/(m/s) | `Kg*Km/r_mp + Beq*F_TO_V`: cancels back-EMF and the cart friction the training data does not have. Back-EMF only (4.486) fails in simulation, 0/16 vs 14/16 (`eval.py --actuator motor --comp bemf`). Beq = 4.3 is nominal: measure it (constant-voltage runs, steady speed) and update it |
 | `V_LIMIT` | 10 V | the DAC ceiling, 17.3 N at standstill; 5 V for the first armed run (step 8) |
 | `SIGN_ALPHA` | +1 or -1 | theta = SIGN_ALPHA * alpha, from the sign of the Quanser linearisation; confirmed by hand in step 7 |
 | `ARM` | 0 | 0 = motor gated off and the controller's history cleared; 1 = hand over |

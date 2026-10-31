@@ -1,0 +1,43 @@
+model:
+  family: gpt2
+  n_dims: 5
+  n_positions: 1024
+  n_embd: 256
+  n_layer: 12
+  n_head: 8
+scaling:
+  states_scale:
+  - 1.0
+  - 2.0
+  - 1.0
+  - 1.0
+  - 25.0
+  control_scale: 10.0
+  context: 50
+training:
+  data: /home/etran52/data/cartpole_lqr
+  out: /home/etran52/data/runs/cartpole_1
+  epochs: 1
+  batch: 64
+  lr: 0.0001
+  window: 120
+  zero_dyn_steps: 50
+  save_every: 200
+  keep_every: 1000
+  max_steps: 0
+  device: cuda
+  resume: null
+  wandb: false
+  log_every: 100
+  workers: 2
+  seed: 42
+  n_layer: 12
+  n_embd: 256
+  n_head: 8
+  weight_decay: 0.0001
+  warmup_fraction: 0.01
+  grad_clip: 1.0
+  loss_weights:
+    control: 1.0
+    state: 5.0
+    switch: 1.0

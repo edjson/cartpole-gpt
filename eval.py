@@ -20,8 +20,10 @@ complete too or the clock runs out.
 
 --track rail puts the viewer's end stops at +-plant.TRACK_HALF; none is the
 old eval (no track at all).  --actuator motor sends the command through the
-motor: volts = plant.force_to_volts with back-EMF compensation, clipped to
-plant.V_CEILING, cart inertia plant.JEQ, uncompensated friction BEQ; ideal
+motor: volts = plant.force_to_volts with the rig's compensation (--comp full:
+back-EMF and friction, rig/setup_transformer.m's default; --comp bemf:
+back-EMF only), clipped to plant.V_CEILING, cart inertia plant.JEQ, friction
+BEQ in the plant; ideal
 applies the force directly and only logs the volts it would have needed.
 --per-trial runs B = 1 loops, bit-faithful to the old per-episode loop; the
 batched default differs from it only by floating-point rounding, which the
@@ -102,10 +104,23 @@ def grid_systems():
     return np.array(list(itertools.product(*axes)))
 
 
+# the old eval_cartpole.py grid sweep (grid_results.csv): 9 x 11 x 8 = 792 plants,
+# wider than the training ranges, every one from theta0 = pi + 0.3
+SWEEP_AXES = (np.round(np.arange(0.30, 0.701, 0.05), 4),     # cart mass, kg
+              np.round(np.arange(0.05, 0.251, 0.02), 4),     # pole mass, kg
+              np.round(np.arange(0.08, 0.361, 0.04), 4))     # pivot to CoG, m
+SWEEP_OFFSET = 0.3
+
+
 def make_trials(systems, pendulum, n, rng):
     """(cart_mass, pole_mass, pole_cog, theta0_offset) arrays with one entry per
     trial: every system x every offset, offsets varying fastest like the old
-    grid sweep.  rig: the rig point; id/ood: n sampled plants; grid: 27 plants."""
+    grid sweep.  rig: the rig point; id/ood: n sampled plants; grid: 27 plants;
+    sweep: the old 792-plant grid sweep, one start each (n is ignored)."""
+    if systems == "sweep":
+        plants = np.array(list(itertools.product(*SWEEP_AXES)))
+        cart, pole, cog = plants.T
+        return cart, pole, cog, np.full(len(plants), SWEEP_OFFSET)
     if systems == "rig":
         plants = np.array([plant.rig_system(pendulum)])
     elif systems == "grid":
@@ -125,8 +140,11 @@ def _param(v, batch, device):
     return torch.as_tensor(np.broadcast_to(np.asarray(v, dtype=np.float32), (batch,)).copy(), device=device)
 
 
+COMP_DRAG = {"full": plant.KV_BEMF + plant.BEQ, "bemf": plant.KV_BEMF}
+
+
 def run_episodes(ctrl, cart_mass, pole_mass, pole_cog, ics, criterion="angle", track="rail",
-                 actuator="ideal", n_steps=1000, hold_steps=500, device="cpu", render=None):
+                 actuator="ideal", n_steps=1000, hold_steps=500, device="cpu", render=None, comp="full"):
     """Close ctrl around the plant for the B trials of ics (B, 4) at once and
     return one metrics row per trial (the CSV columns except idx and the
     plant).  The plant parameters broadcast to (B,).  A finished trial keeps
@@ -163,7 +181,7 @@ def run_episodes(ctrl, cart_mass, pole_mass, pole_cog, ics, criterion="angle", t
         mode = np.reshape(np.asarray(mode), batch)
 
         force = torch.as_tensor(u, dtype=torch.float32, device=device)
-        volts = plant.force_to_volts(force, state[:, 1])
+        volts = plant.force_to_volts(force, state[:, 1], drag=COMP_DRAG[comp])
         if actuator == "motor":
             state = plant.rk4_step_volts(state, volts.clamp(-plant.V_CEILING, plant.V_CEILING), jeq, pm, pc)
         else:
@@ -244,7 +262,7 @@ def load_test_set(path, n=None):
 
 
 def run_incontext(ctrl, xs_exp, ys_exp, plants, context, track="none", actuator="ideal", device="cpu",
-                  hold_steps=500):
+                  hold_steps=500, comp="full"):
     """The old in-context rollout.  The model is seeded with the first `context`
     expert states (the passive prefix) and the controls between them, keeps a
     window of exactly `context` states (ctrl.max_context must equal it), and
@@ -274,7 +292,7 @@ def run_incontext(ctrl, xs_exp, ys_exp, plants, context, track="none", actuator=
         mode = np.reshape(np.asarray(mode), B)
         force = torch.as_tensor(u, dtype=torch.float32, device=device)
         if actuator == "motor":
-            volts = plant.force_to_volts(force, state[:, 1]).clamp(-plant.V_CEILING, plant.V_CEILING)
+            volts = plant.force_to_volts(force, state[:, 1], drag=COMP_DRAG[comp]).clamp(-plant.V_CEILING, plant.V_CEILING)
             state = plant.rk4_step_volts(state, volts, jeq, pm, pc)
         else:
             state = plant.rk4_step(state, force, cm, pm, pc)
@@ -416,8 +434,12 @@ def main(argv=None):
                    help="angle: README criterion (default); strict: the old eval's angle + |x| + |theta_dot|")
     p.add_argument("--track", choices=("rail", "none"), default="rail", help="rail: end stops at +-%.3f m; none: the old eval" % plant.TRACK_HALF)
     p.add_argument("--actuator", choices=("ideal", "motor"), default="ideal", help="motor: force -> volts -> motor force, DAC-clipped")
+    p.add_argument("--comp", choices=tuple(COMP_DRAG), default="full",
+                   help="motor mode's force -> volts compensation: full = back-EMF + friction (the rig default), bemf = back-EMF only")
     p.add_argument("--pendulum", choices=tuple(plant.PENDULUMS), default=plant.PENDULUM)
-    p.add_argument("--systems", choices=("rig", "id", "ood", "grid"), default="rig")
+    p.add_argument("--systems", choices=("rig", "id", "ood", "grid", "sweep"), default="rig",
+                   help="rig point; id/ood sampled plants; grid: 27 plants x n starts; sweep: the old 792-plant "
+                        "grid_results.csv sweep, one start each")
     p.add_argument("--n", type=int, default=N_IC, help="initial conditions per plant, theta0 = pi + linspace(-1, 1, n); "
                                                       "for id/ood also the number of sampled plants")
     p.add_argument("--episode-s", type=float, default=EPISODE_S)
@@ -445,7 +467,7 @@ def main(argv=None):
     cart, pole, cog, offsets = make_trials(args.systems, args.pendulum, args.n, np.random.default_rng(args.seed))
     ics = initial_states(offsets)
     n_trials = len(ics)
-    kw = dict(criterion=args.criterion, track=args.track, actuator=args.actuator,
+    kw = dict(criterion=args.criterion, track=args.track, actuator=args.actuator, comp=args.comp,
               n_steps=int(round(args.episode_s / plant.DT)), hold_steps=int(round(args.hold_s / plant.DT)),
               device=device, render=make_renderer() if args.render else None)
     print(f"backend {args.backend} ({args.checkpoint if args.backend == 'torch' else 'onnx'}) on {device} | "
@@ -494,7 +516,7 @@ def main_incontext(args):
             xs, ys, plants = load_test_set(path, n)
             ctrl = build_controller(backend, device, args.u_limit, max_context=c)
             t0 = time.perf_counter()
-            _, _, crows = run_incontext(ctrl, xs, ys, plants, c, track=args.track, actuator=args.actuator,
+            _, _, crows = run_incontext(ctrl, xs, ys, plants, c, track=args.track, actuator=args.actuator, comp=args.comp,
                                         device=device, hold_steps=int(round(args.hold_s / plant.DT)))
             for i, r in enumerate(crows):
                 r = {"idx": i, "cartmass": float(plants[0][i]), "polemass": float(plants[1][i]),

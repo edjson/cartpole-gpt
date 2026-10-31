@@ -175,3 +175,12 @@ def test_incontext_cli(tmp_path, ckpt_path):
     assert [r["context"] for r in rows] == ["1"] * 4 + ["50"] * 4
     assert all(float(r["state_mse"]) >= 0 and float(r["control_mae"]) >= 0 for r in rows)
     assert all(int(r["held_end"]) in (0, 1) and float(r["peak_abs_u_N"]) <= 50 + 1e-6 for r in rows)
+
+
+def test_sweep_matches_old_grid():
+    """--systems sweep is the old grid_results.csv sweep: 792 plants, one start at pi + 0.3."""
+    cart, pole, cog, off = E.make_trials("sweep", "medium", 16, np.random.default_rng(0))
+    assert len(cart) == 792
+    assert sorted(set(np.round(cart, 2))) == [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7]
+    assert len(set(np.round(pole, 2))) == 11 and len(set(np.round(cog, 2))) == 8
+    assert np.allclose(np.degrees(np.pi + off), 197.19, atol=0.01)

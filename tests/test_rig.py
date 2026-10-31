@@ -220,7 +220,8 @@ def test_rig_sources_agree_with_the_contract():
     setup = _matlab_assignments("setup_transformer.m")
     assert float(setup["CTRL_TS"]) == plant.DT and float(setup["U_LIMIT"]) == make_ref.U_LIMIT
     assert eval(setup["F_TO_V"], {}, quanser) == pytest.approx(1 / plant.FORCE_PER_VOLT)
-    assert eval(setup["KV_COMP"], {}, quanser) == pytest.approx(plant.KV_BEMF / plant.FORCE_PER_VOLT)
+    assert eval(setup["KV_COMP"], dict(quanser, F_TO_V=1 / plant.FORCE_PER_VOLT), quanser) == \
+        pytest.approx((plant.KV_BEMF + plant.BEQ) / plant.FORCE_PER_VOLT)          # back-EMF + friction
     assert eval(setup["V_LIMIT"], {}, quanser) == plant.V_CEILING
     assert setup["ARM"] == "0" and setup["ALPHA_LIM_ENABLE"] == "0"
 

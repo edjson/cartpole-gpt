@@ -382,6 +382,9 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--smoke", action="store_true", help="tiny dataset: 2 x 4 train, contexts 1 and 50")
+    p.add_argument("--tests-only", action="store_true",
+                   help="write only the test files; the training files' random draws are still made (not "
+                        "simulated), so the test sets equal those of the full run with the same seed")
     a = p.parse_args(argv)
     if a.smoke:
         a.n_train, a.batch, a.n_test, a.contexts = 2, 4, 1, [1, 50]
@@ -391,8 +394,10 @@ def main(argv=None):
     torch.manual_seed(a.seed)
     for i in range(a.n_train):
         systems = plant.sample_systems(a.batch, "id")
-        write_npz(os.path.join(a.out, f"batch_{i}.npz"), a.expert, systems, sample_ics(a.batch),
-                  a.steps, ZERO_DYN_STEPS, STAB_NOISE, a.device)
+        ics = sample_ics(a.batch)
+        if not a.tests_only:
+            write_npz(os.path.join(a.out, f"batch_{i}.npz"), a.expert, systems, ics,
+                      a.steps, ZERO_DYN_STEPS, STAB_NOISE, a.device)
     for dist in ("id", "ood"):
         for j in range(a.n_test):
             systems = plant.sample_systems(a.batch, dist)

@@ -9,9 +9,10 @@ U_LIMIT = 50;                                       % N, the controller's own cl
 % The model commands cart FORCE in newtons; the amplifier takes volts.  The
 % diagram applies V = F_TO_V * F + KV_COMP * x_dot (add_transformer.m):
 F_TO_V  = Rm * r_mp / (eta_g * Kg * eta_m * Kt);    % volts per newton of cart force (0.5792 V/N)
-KV_COMP = Kg * Km / r_mp;                           % back-EMF only (4.486 V/(m/s)); the data has no cart friction.
-                                                    % KV_COMP = Kg*Km/r_mp + Beq*F_TO_V (6.98) also cancels Beq, which
-                                                    % the plant model does not include: measure before using it.
+KV_COMP = Kg * Km / r_mp + Beq * F_TO_V;            % back-EMF AND cart friction (6.98 V/(m/s), the Lab-1 block's value).
+                                                    % The data has no friction: with back-EMF only (Kg*Km/r_mp, 4.49) the
+                                                    % uncompensated Beq took the sim from 14/16 to 0/16 (eval.py --comp bemf).
+                                                    % Beq = 4.3 is Quanser's nominal NO_LOAD value: measure it on this rig.
 V_LIMIT = min(VMAX_AMP, K_AMP * VMAX_DAC);          % V; the 10 V DAC ceiling = 17 N at standstill.  FIRST RUNS: set
                                                     % V_LIMIT = 5 (8.6 N at standstill, less once the cart moves: the sim's
                                                     % rig-point runs peak at 3.7-5.6 V, so 5 V clips the swing-up but shows

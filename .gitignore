@@ -18,3 +18,4 @@ rig/cartpole_transformer.onnx
 # (gh release download checkpoint-216696 -D models/44fa9c62_step216696/)
 models/*/*.pt
 rig/third_party/
+models/*/*.log

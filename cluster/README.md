@@ -27,3 +27,17 @@ python rig/export_onnx.py --checkpoint models/<run>/checkpoint_epoch1_step300000
 
 `train.py --max-steps N` is for smoke runs only: it schedules the cosine over N
 steps.  The real run takes its schedule length from the dataset size.
+
+## Evaluating on the cluster
+
+`cluster/eval.sbatch` runs every test of the old repo on a run directory (and
+optionally a second one for comparison): the 16 rig starts in four plant
+settings, the old 792-plant grid sweep three ways, sampled in- and
+out-of-distribution plants, and the in-context test on the run's own test sets.
+About an hour per checkpoint on an A100; it needs a GPU (the sweep alone is
+about 11 hours on CPU).
+
+```bash
+CONDA_ENV=cartpole-gpt CKPT=~/data/runs/cartpole_1 DATA=~/data/cartpole_lqr sbatch cluster/eval.sbatch
+cat ~/data/runs/cartpole_1/eval/summary.txt          # when it is done
+```

@@ -80,7 +80,7 @@ rtOut = add_block('simulink/Signal Attributes/Rate Transition', [mdl '/RT to bas
     'Position', at(4, 0));
 f2v = add_block('simulink/Math Operations/Gain', [mdl '/F to V'], 'Gain', 'F_TO_V', 'Position', at(5, 0));
 dmxF = add_block('simulink/Signal Routing/Demux', [mdl '/Demux X fast'], 'Outputs', '4', 'Position', at(4, 1));
-kv = add_block('simulink/Math Operations/Gain', [mdl '/back-EMF comp'], 'Gain', 'KV_COMP', 'Position', at(5, 1));
+kv = add_block('simulink/Math Operations/Gain', [mdl '/drag comp'], 'Gain', 'KV_COMP', 'Position', at(5, 1));
 sm = add_block('simulink/Math Operations/Sum', [mdl '/F to V sum'], 'Inputs', '++', 'Position', at(6, 0));
 sat = add_block('simulink/Discontinuities/Saturation', [mdl '/V limit'], ...
     'UpperLimit', 'V_LIMIT', 'LowerLimit', '-V_LIMIT', 'Position', at(7, 0));
