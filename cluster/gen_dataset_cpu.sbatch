@@ -16,6 +16,13 @@
 # threads: 9 s per file).
 eval "$(conda shell.bash hook)"
 conda activate "${CONDA_ENV:-cartpole-gpt}"
+if ! python -c "import torch, numpy" 2>/dev/null; then
+    echo "ERROR: env '${CONDA_ENV:-cartpole-gpt}' did not activate or lacks torch/numpy"
+    echo "  active env: ${CONDA_DEFAULT_ENV:-none}   python: $(which python)"
+    conda env list
+    exit 1
+fi
+echo "env ${CONDA_DEFAULT_ENV}: $(which python)"
 cd "${REPO:-$SLURM_SUBMIT_DIR}" || exit 1    # submit from the repo root, or set REPO
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK MKL_NUM_THREADS=$SLURM_CPUS_PER_TASK
 python -c "import torch; print('torch', torch.__version__, 'threads', torch.get_num_threads())"
