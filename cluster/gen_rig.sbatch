@@ -22,6 +22,9 @@
 # 4.5 h per task, --array=0-1 about 9 h, --array=0-0 one job of about 18 h.
 eval "$(conda shell.bash hook)"
 conda activate "${CONDA_ENV:-cartpole-gpt}"
+# a module loaded in the submitting shell (spack python-venv, ...) can put its own
+# python ahead of the env's: the env's bin goes first
+export PATH="$CONDA_PREFIX/bin:$PATH"
 if ! python -c "import torch, numpy" 2>/dev/null; then
     echo "ERROR: env '${CONDA_ENV:-cartpole-gpt}' did not activate or lacks torch/numpy"
     echo "  active env: ${CONDA_DEFAULT_ENV:-none}   python: $(which python)"
