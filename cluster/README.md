@@ -45,8 +45,8 @@ cat ~/data/runs/cartpole_1/eval/summary.txt          # when it is done
 ## The realistic rig model
 
 ```bash
-CONDA_ENV=cartpole-gpt DATA=~/data/cartpole_rig sbatch cluster/gen_rig.sbatch     # 9 array tasks, ~2.5 h
-# when all nine are done:
+CONDA_ENV=cartpole-gpt DATA=~/data/cartpole_rig sbatch cluster/gen_rig.sbatch     # 4 array tasks, ~4.5 h (fit --array to your job limit)
+# when all tasks are done:
 CONDA_ENV=cartpole-gpt DATA=~/data/cartpole_rig OUT=~/data/runs/rig_1 EPOCHS=2 \
     TRAIN_ARGS="--max-x 0.3" sbatch cluster/train.sbatch
 ```
