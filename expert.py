@@ -16,6 +16,7 @@ old generator used (batch_{i}, test_{id,ood}_ctx{c}).
 """
 
 import argparse
+import json
 import math
 import os
 import time
@@ -341,30 +342,224 @@ class DDPExpert:
         return xs, ys, accepted
 
 
+
+# --------------------------------------------------------------------------
+# The realistic-rig expert (plant.RigConfig): voltage, friction, delay, sensors
+# --------------------------------------------------------------------------
+# Energy swing-up then LQR, ported from current_cartpole's 75 ms branch
+# (workCon_cartpole_aigym.py @0c2cd5b, validated there at 75 ms / 3 V), with
+# its delay model generalized from exactly one step to any fraction of a step.
+# The expert is privileged: it acts on the TRUE state and knows each plant's
+# parameters.  The model learns from what the rig's sensors report.
+RIG_K_E, RIG_K_P, RIG_K_D = 60.0, 8.0, 10.0  # pump strong enough for pivot friction, centring that keeps |x| small
+RIG_PUMP_FRAC = 0.7          # pump capped at this fraction of the acceleration v_limit can give
+RIG_SWITCH_ANGLE = 0.5       # rad: hand-over window ...
+RIG_SWITCH_RATE = 1.5        # rad/s
+RIG_ROA = 250.0              # ... and the LQR's own cost-to-go z'Pz must be below this
+RIG_SWITCH_BACK = 0.5        # rad from upright: a lost catch goes back to swinging
+RIG_LQR_Q = (10.0, 1.0, 10.0, 1.0, 0.0)     # [x, x_dot, theta, theta_dot, v_on_amp]
+RIG_LQR_R = plant.FORCE_PER_VOLT ** 2       # one unit of R costs the same cart force as R = 1 did in newtons
+RIG_ZERO_DYN_SECONDS = 1.875                 # passive prefix (25 steps at 75 ms)
+
+
+def rig_linear(p):
+    """Continuous (A, B) about upright for the voltage plant, batched over p's
+    (B,) tensors: motor drag, cart friction and pivot friction included."""
+    m_c, m_p, l = p["cart"], p["pole"], p["cog"]
+    M = m_c + m_p
+    D = l * (4.0 * m_c + m_p) / (3.0 * M)             # effective length of the gym model
+    a23 = -(G * m_p * l) / (M * D)
+    a43 = G / D
+    b2 = 1.0 / M + (m_p * l) / (M * M * D)            # d x_acc / d F
+    b4 = -1.0 / (M * D)                               # d theta_acc / d F
+    c = plant.KV_BEMF + p["beq"]
+    a44 = -p["bp"] / (m_p * l * D)
+    a24 = -(m_p * l / M) * a44
+    z, o = torch.zeros_like(m_c), torch.ones_like(m_c)
+    A = torch.stack([torch.stack([z, o, z, z], -1),
+                     torch.stack([z, -c * b2, a23, a24], -1),
+                     torch.stack([z, z, z, o], -1),
+                     torch.stack([z, -c * b4, a43, a44], -1)], -2)
+    B = torch.stack([z, b2 * p["kf"], z, b4 * p["kf"]], -1).unsqueeze(-1)
+    return A, B
+
+
+def _phi_gamma(A, B, tau):
+    """e^{A tau} and int_0^tau e^{A s} B ds for per-plant tau (B,)."""
+    n = A.shape[-1]
+    top = torch.cat([A, B], -1)
+    bot = torch.zeros(A.shape[:-2] + (1, n + 1), dtype=A.dtype, device=A.device)
+    E = torch.matrix_exp(torch.cat([top, bot], -2) * tau[:, None, None])
+    return E[..., :n, :n], E[..., :n, n:]
+
+
+def rig_lqr(p, cfg, iters=800):
+    """Discrete LQR on the delay-augmented plant z = [state, v_on_amp].
+    Over one step the previous command acts for d*dt and the new one for
+    (1-d)*dt (d = delay quantized to substeps, as step_rig applies it):
+        s' = Ad s + B1 v_prev + B2 v_new,   z' = [s', v_new]
+    d = 1 is the 75 ms branch's one-step-delay design; d = 0 the undelayed one.
+    Returns K (B,5) with v_new = -K z, and the Riccati solution P (B,5,5)."""
+    A, B = rig_linear({k: v.double() for k, v in p.items()})
+    d = torch.round(p["delay"].double() * cfg.n_sub) / cfg.n_sub
+    Ad, _ = _phi_gamma(A, B, torch.full_like(d, cfg.dt))
+    phi_r, gam_r = _phi_gamma(A, B, (1 - d) * cfg.dt)
+    _, gam_d = _phi_gamma(A, B, d * cfg.dt)
+    B2, B1 = gam_r, phi_r @ gam_d
+    bs = Ad.shape[0]
+    Aa = torch.zeros(bs, 5, 5, dtype=A.dtype, device=A.device)
+    Aa[:, :4, :4], Aa[:, :4, 4:] = Ad, B1
+    Ba = torch.zeros(bs, 5, 1, dtype=A.dtype, device=A.device)
+    Ba[:, :4], Ba[:, 4, 0] = B2, 1.0
+    Q = torch.diag(torch.tensor(RIG_LQR_Q, dtype=A.dtype, device=A.device)).expand(bs, 5, 5)
+    At, Bt = Aa.transpose(-1, -2), Ba.transpose(-1, -2)
+    P = Q.clone()
+    for _ in range(iters):
+        BtP = Bt @ P
+        K = (BtP @ Aa) / (RIG_LQR_R + BtP @ Ba)
+        P_next = Q + At @ P @ (Aa - Ba @ K)
+        P_next = 0.5 * (P_next + P_next.transpose(-1, -2))
+        done = torch.max(torch.abs(P_next - P)) < 1e-9
+        P = P_next
+        if done:
+            break
+    BtP = Bt @ P
+    K = ((BtP @ Aa) / (RIG_LQR_R + BtP @ Ba)).squeeze(-2)
+    return K.float(), P.float()
+
+
+class RigExpert:
+    """Batched expert on the realistic rig model.  systems: dict of (B,)
+    arrays (plant.sample_rig_systems); cfg: plant.RigConfig."""
+
+    def __init__(self, systems, cfg, device="cpu"):
+        self.cfg, self.device = cfg, device
+        self.p = plant.rig_tensors(systems, device)
+        self.K, self.P = rig_lqr(self.p, cfg)
+        n = self.p["cart"].shape[0]
+        self.switched = torch.zeros(n, dtype=torch.bool, device=device)
+        self.switch_at = torch.round(self.p["delay"] * cfg.n_sub)
+
+    def _predict(self, state, v_prev):
+        """The state when the new command takes over: v_prev applied for
+        each plant's own delay (whole substeps)."""
+        h = self.cfg.dt / self.cfg.n_sub
+        out = state
+        for i in range(self.cfg.n_sub):
+            active = self.switch_at > i
+            if not bool(active.any()):
+                break
+            k1 = plant.deriv_rig(out, v_prev, self.p)
+            k2 = plant.deriv_rig(out + 0.5 * h * k1, v_prev, self.p)
+            k3 = plant.deriv_rig(out + 0.5 * h * k2, v_prev, self.p)
+            k4 = plant.deriv_rig(out + h * k3, v_prev, self.p)
+            out = torch.where(active[:, None], out + (h / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4), out)
+        return out
+
+    def __call__(self, state, v_prev):
+        """True state (B,4) and the volts already on the amplifier -> (volts, mode)."""
+        p, cfg = self.p, self.cfg
+        # the LQR acts on the CURRENT state plus the volts on the amplifier: that
+        # augmented state already carries the delay.  The hand-over test and the
+        # swing-up law look at the state the new command will meet.
+        eq = plant.nearest_upright(state[:, 2])
+        zero = torch.zeros_like(eq)
+        z_now = torch.cat([state - torch.stack([zero, zero, eq, zero], 1), v_prev.unsqueeze(-1)], -1)
+        v_lqr = -(self.K * z_now).sum(1)
+        pred = self._predict(state, v_prev)
+        eq_p = plant.nearest_upright(pred[:, 2])
+        z = torch.cat([pred - torch.stack([zero, zero, eq_p, zero], 1), v_prev.unsqueeze(-1)], -1)
+        near = ((pred[:, 2] - eq_p).abs() < RIG_SWITCH_ANGLE) & (pred[:, 3].abs() < RIG_SWITCH_RATE)
+        near &= torch.einsum("bi,bij,bj->b", z, self.P, z) < RIG_ROA
+        self.switched = self.switched | near
+        lost = (state[:, 2] - plant.nearest_upright(state[:, 2])).abs() > RIG_SWITCH_BACK
+        self.switched = self.switched & ~lost
+
+        m_c, m_p, l = p["cart"], p["pole"], p["cog"]
+        x, x_dot, th, th_dot = pred[:, 0], pred[:, 1], pred[:, 2], pred[:, 3]
+        th2, th2_dot = th + math.pi, -th_dot                  # the pump works in the hanging frame
+        c2, s2 = torch.cos(th2), torch.sin(th2)
+        e_tilde = -G * l * m_p + 0.5 * l * m_p * (-2 * G * c2 + l * th2_dot * th2_dot)
+        a_cap = RIG_PUMP_FRAC * p["kf"] * cfg.v_limit / (m_c + m_p)
+        pump = torch.clamp(RIG_K_E * e_tilde * torch.sign(c2 * th2_dot), -a_cap, a_cap)
+        xpp = pump - RIG_K_P * x - RIG_K_D * x_dot
+        th2_pp = -c2 / l * xpp - G / l * s2
+        f = (m_p + m_c) * xpp + c2 * l * m_p * th2_pp - s2 * l * m_p * th2_dot * th2_dot
+        v_swing = (f + (plant.KV_BEMF + p["beq"]) * x_dot) / p["kf"]   # invert the motor exactly
+        v = torch.clamp(torch.where(self.switched, v_lqr, v_swing), -cfg.v_limit, cfg.v_limit)
+        return v, self.switched.float()
+
+    def rollout(self, x0, n_steps, zero_dyn_steps, noise):
+        """x0 (B,4) true initial states.  Returns
+        obs (B,n_steps,4)   what the rig's sensors report (the model's input)
+        ys  (B,n_steps-1,2) [volts commanded at step i, mode -1/0/1]
+        ok  (B,) all True
+        and keeps the true states in self.true_states (B,n_steps,4)."""
+        cfg = self.cfg
+        B = x0.shape[0]
+        state = x0.clone()
+        sensor = plant.SensorFilter(state, cfg)
+        obs = torch.zeros(n_steps, B, 4, device=x0.device)
+        true = torch.zeros(n_steps, B, 4, device=x0.device)
+        ys = torch.zeros(n_steps - 1, B, 2, device=x0.device)
+        v_amp = torch.zeros(B, device=x0.device)
+        self.switched = torch.zeros(B, dtype=torch.bool, device=x0.device)
+        for i in range(n_steps - 1):
+            obs[i], true[i] = sensor.read(), state
+            if i < zero_dyn_steps:
+                v_cmd, mode = torch.zeros(B, device=x0.device), torch.full((B,), -1.0, device=x0.device)
+            else:
+                v_cmd, mode = self(state, v_amp)
+            state = plant.step_rig(state, v_amp, v_cmd, self.p, cfg, sensor)
+            if noise:
+                state = torch.where(self.switched[:, None], state + torch.randn_like(state) * noise, state)
+                sensor.state = state
+            ys[i, :, 0], ys[i, :, 1] = v_cmd, mode
+            v_amp = v_cmd
+        obs[-1], true[-1] = sensor.read(), state
+        self.true_states = true.permute(1, 0, 2).contiguous()
+        return obs.permute(1, 0, 2).contiguous(), ys.permute(1, 0, 2).contiguous(), torch.ones(B, dtype=torch.bool, device=x0.device)
+
 EXPERTS = {"lqr": EnergyLQRExpert, "ddp": DDPExpert}
 
 
-def generate(expert, systems, ics, n_steps, zero_dyn_steps, noise, device="cpu"):
-    """Label N trajectories with `expert` ("lqr" | "ddp", or an expert class).
+def generate(expert, systems, ics, n_steps, zero_dyn_steps, noise, device="cpu", cfg=None):
+    """Label N trajectories with `expert` ("lqr" | "ddp" | "rig", or an expert class).
 
-    systems: (cart_mass, pole_mass, pole_cog), each (N,) (plant.sample_systems)
-    ics: (N, 4) initial states          n_steps: states per trajectory (560)
+    systems: (cart_mass, pole_mass, pole_cog), each (N,) (plant.sample_systems);
+             for "rig" the dict of plant.sample_rig_systems
+    ics: (N, 4) initial states          n_steps: states per trajectory
     zero_dyn_steps: passive prefix      noise: STAB_NOISE for training data, 0 for test data
+    cfg: plant.RigConfig, "rig" only
     Returns xs (N, n_steps, 4), ys (N, n_steps-1, 2) float32 tensors on
     `device` and expert_ok (N,) bool: False where the requested expert failed
-    and the row carries EnergyLQRExpert labels instead."""
+    and the row carries EnergyLQRExpert labels instead.  For "rig", xs is what
+    the rig's sensors report and the true states are in generate.true_states."""
+    x0 = torch.as_tensor(ics, dtype=torch.float32, device=device)
+    if expert == "rig":
+        ex = RigExpert(systems, cfg or plant.RigConfig(), device)
+        out = ex.rollout(x0, n_steps, zero_dyn_steps, noise)
+        generate.true_states = ex.true_states
+        return out
     cls = EXPERTS[expert] if isinstance(expert, str) else expert
     cm, pm, pl = (torch.as_tensor(v, dtype=torch.float32, device=device) for v in systems)
-    x0 = torch.as_tensor(ics, dtype=torch.float32, device=device)
     return cls(cm, pm, pl).rollout(x0, n_steps, zero_dyn_steps, noise)
 
 
-def write_npz(path, expert, systems, ics, n_steps, zero_dyn_steps, noise, device):
+def write_npz(path, expert, systems, ics, n_steps, zero_dyn_steps, noise, device, cfg=None):
     t0 = time.perf_counter()
-    xs, ys, ok = generate(expert, systems, ics, n_steps, zero_dyn_steps, noise, device)
-    cm, pm, pl = (np.asarray(v, dtype=np.float64) for v in systems)
-    np.savez(path, xs=xs.cpu().numpy(), ys=ys.cpu().numpy(), cart_mass=cm, pole_mass=pm, pole_cog=pl,
-             dt=DT, zero_dyn_steps=zero_dyn_steps, expert=expert, expert_ok=ok.cpu().numpy())
+    xs, ys, ok = generate(expert, systems, ics, n_steps, zero_dyn_steps, noise, device, cfg)
+    meta = dict(zero_dyn_steps=zero_dyn_steps, expert=expert, expert_ok=ok.cpu().numpy())
+    if expert == "rig":
+        true = generate.true_states.cpu().numpy()
+        meta.update(dt=cfg.dt, v_limit=cfg.v_limit, rig_config=json.dumps(cfg.to_dict()), xs_true=true,
+                    peak_abs_x=np.abs(true[..., 0]).max(1), cart_mass=np.asarray(systems["cart"]),
+                    pole_mass=np.asarray(systems["pole"]), pole_cog=np.asarray(systems["cog"]),
+                    **{f"rig_{k}": np.asarray(systems[k]) for k in plant.RIG_PARAMS})
+    else:
+        cm, pm, pl = (np.asarray(v, dtype=np.float64) for v in systems)
+        meta.update(dt=DT, cart_mass=cm, pole_mass=pm, pole_cog=pl)
+    np.savez(path, xs=xs.cpu().numpy(), ys=ys.cpu().numpy(), **meta)
     print(f"{path}: {xs.shape[0]} trajectories, {int(ok.sum())} with {expert} labels, "
           f"{time.perf_counter() - t0:.1f} s", flush=True)
 
@@ -372,39 +567,59 @@ def write_npz(path, expert, systems, ics, n_steps, zero_dyn_steps, noise, device
 def main(argv=None):
     p = argparse.ArgumentParser(description="generate expert-labelled cart-pole data (.npz)")
     p.add_argument("--out", required=True, help="output dir")
-    p.add_argument("--expert", choices=sorted(EXPERTS), default="lqr")
+    p.add_argument("--expert", choices=sorted(EXPERTS) + ["rig"], default="lqr",
+                   help="lqr / ddp: the ideal plant of checkpoint 216696; rig: the realistic rig model "
+                        "(motor volts, friction, delay, sensors; see plant.RigConfig)")
     p.add_argument("--n-train", type=int, default=6400, help="training files batch_{i}.npz (6400 = the checkpoint's dataset)")
     p.add_argument("--batch", type=int, default=3000, help="trajectories per file")
     p.add_argument("--n-test", type=int, default=1, help="test system sets per distribution")
     p.add_argument("--contexts", type=int, nargs="+", default=[1, 5, 10, 25, 50],
                    help="zero-dynamics prefixes of the test files")
-    p.add_argument("--steps", type=int, default=560, help="states per trajectory")
+    p.add_argument("--steps", type=int, default=None, help="states per trajectory (560 ideal, 300 rig = 22.5 s)")
+    p.add_argument("--dt", type=float, default=0.075, help="rig only: control period, s")
+    p.add_argument("--v-limit", type=float, default=5.0, help="rig only: voltage limit, V")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--smoke", action="store_true", help="tiny dataset: 2 x 4 train, contexts 1 and 50")
+    p.add_argument("--first-file", type=int, default=0,
+                   help="rig only: index of the first training file, for splitting generation across jobs")
+    p.add_argument("--no-tests", action="store_true", help="skip the test files (array jobs other than one)")
     p.add_argument("--tests-only", action="store_true",
                    help="write only the test files; the training files' random draws are still made (not "
                         "simulated), so the test sets equal those of the full run with the same seed")
     a = p.parse_args(argv)
+    rig = a.expert == "rig"
+    cfg = plant.RigConfig(dt=a.dt, v_limit=a.v_limit) if rig else None
+    steps = a.steps or (int(round(22.5 / a.dt)) if rig else 560)
+    prefix = int(round(RIG_ZERO_DYN_SECONDS / a.dt)) if rig else ZERO_DYN_STEPS
     if a.smoke:
         a.n_train, a.batch, a.n_test, a.contexts = 2, 4, 1, [1, 50]
+    draw = (lambda n, dist: plant.sample_rig_systems(n, cfg, dist)) if rig else (lambda n, dist: plant.sample_systems(n, dist))
     os.makedirs(a.out, exist_ok=True)
     # one global seed and the old draw order: systems, then ICs, per file
     np.random.seed(a.seed)
     torch.manual_seed(a.seed)
-    for i in range(a.n_train):
-        systems = plant.sample_systems(a.batch, "id")
+    for i in range(a.first_file, a.first_file + a.n_train):
+        if rig:
+            # rig data seeds every file on its own, so array jobs are independent and reproducible
+            np.random.seed(a.seed * 1_000_003 + i)
+            torch.manual_seed(a.seed * 1_000_003 + i)
+        systems = draw(a.batch, "id")
         ics = sample_ics(a.batch)
         if not a.tests_only:
             write_npz(os.path.join(a.out, f"batch_{i}.npz"), a.expert, systems, ics,
-                      a.steps, ZERO_DYN_STEPS, STAB_NOISE, a.device)
+                      steps, prefix, STAB_NOISE, a.device, cfg)
+    if a.no_tests:
+        return
+    if rig:
+        np.random.seed(a.seed * 1_000_003 - 1)
     for dist in ("id", "ood"):
         for j in range(a.n_test):
-            systems = plant.sample_systems(a.batch, dist)
+            systems = draw(a.batch, dist)
             for c in a.contexts:
                 tag = f"test_{dist}_ctx{c}" if a.n_test == 1 else f"test_{dist}_{j}_ctx{c}"
                 write_npz(os.path.join(a.out, tag + ".npz"), a.expert, systems, sample_ics(a.batch),
-                          a.steps, c, 0.0, a.device)
+                          steps, c, 0.0, a.device, cfg)
 
 
 if __name__ == "__main__":

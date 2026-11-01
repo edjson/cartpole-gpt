@@ -143,6 +143,35 @@ Local cost of the original recipe (6400 batches of 3000 trajectories, 300,000 tr
 data generation 6.5 s per batch (about 12 hours, 258 GB), training 0.55 s per step (about 46 hours; the
 checkpoint's 216,696 steps are about 33 hours). The DDP expert is about 10 s per trajectory on one CPU core.
 
+## The realistic rig model (`--expert rig`)
+
+Checkpoint 216696 and the cluster retrain were trained in an ideal world: cart force, no friction, exact
+state. `plant.RigConfig` is the rig as the model will meet it, randomized per training plant so one model
+covers a range:
+
+| effect | training range (rig nominal) |
+|---|---|
+| command | motor volts, clipped at `--v-limit` (5 V) |
+| motor strength | 0.8-1.2 x 1.7265 N/V, plus back-EMF drag |
+| cart inertia (cart + geared rotor) | 0.55-0.85 kg (0.703) |
+| cart friction | 2-7 N.s/m (4.3) |
+| pivot friction | 0-0.001 N.m.s/rad (Quanser lists 0.0024; unmeasured, see below) |
+| actuation delay | 0-1 control step |
+| sensing | encoder resolution, velocities from the rig's 10 Hz filter |
+
+The expert sees the true state and knows each plant (energy swing-up, then an LQR designed for that plant's
+motor, friction and delay); the model learns from what the sensors report. The control period (`--dt`,
+75 ms) and voltage limit are fixed per model; everything else can be changed when testing:
+
+```bash
+python eval.py --checkpoint runs/rig_1 --beq 6.0 --delay 0.5 --kf 0.9   # any value inside the trained ranges
+```
+
+At Quanser's listed pivot friction (0.0024) the expert cannot swing up at 5 V without the cart passing the
+0.3 m watchdog, so the range stops at 0.001. Measure it on the rig (let the pendulum swing freely and fit
+the decay) before trusting either number; the expert's weak corner is top pivot friction with a full step of
+delay. Training keeps only trajectories that end upright with the cart inside 0.3 m (`--max-x 0.3`).
+
 ## Sim-to-real knobs
 
 `eval.py` can put the known plant mismatches into the simulation before the rig is touched:

@@ -26,6 +26,7 @@ the WANDB_* environment variables).
 
 import argparse
 import functools
+import json
 import os
 import pickle
 import random
@@ -88,6 +89,18 @@ def load_chunk(path):
     return xs.float(), ys.float()
 
 
+def chunk_meta(path):
+    """What a .npz chunk says about itself (empty for legacy pickles): dt,
+    v_limit, zero_dyn_steps, rig_config, and peak_abs_x per trajectory."""
+    if not path.endswith(".npz"):
+        return {}
+    with np.load(path) as d:
+        meta = {k: d[k] for k in ("dt", "v_limit", "zero_dyn_steps", "peak_abs_x") if k in d.files}
+        if "rig_config" in d.files:
+            meta["rig_config"] = json.loads(str(d["rig_config"]))
+    return meta
+
+
 def state_features(xs):
     """(N,T,4) raw states -> (N,T,5) [x, x_dot, cos th, sin th, th_dot], unscaled."""
     theta = xs[..., 2]
@@ -137,12 +150,13 @@ class WindowDataset(Dataset):
 
 
 # ---- loss -------------------------------------------------------------------
-def loss_terms(model, xs, ys):
+def loss_terms(model, xs, ys, control_scale=M.CONTROL_SCALE):
     """The three unweighted losses of one raw window batch: xs (B,T,5)
-    features, ys (B,T,2) = [force N, mode -1/0/1].  Scaling and the mode
-    shift to classes 0/1/2 happen here, as in the legacy train_step."""
+    features, ys (B,T,2) = [command (N, or V for rig data), mode -1/0/1].
+    Scaling and the mode shift to classes 0/1/2 happen here, as in the legacy
+    train_step."""
     xs = xs / torch.tensor(M.STATES_SCALE, device=xs.device)
-    ys = ys / torch.tensor([M.CONTROL_SCALE, 1.0], device=ys.device)
+    ys = ys / torch.tensor([control_scale, 1.0], device=ys.device)
     mode = ys[..., 1]
     ys_in = ys.clone()
     ys_in[..., 1] = mode + 1
@@ -160,16 +174,16 @@ def total_loss(terms):
             + LOSS_WEIGHTS["switch"] * terms["switch"])
 
 
-def compute_loss(model, xs, ys):
+def compute_loss(model, xs, ys, control_scale=M.CONTROL_SCALE):
     """The legacy train_step loss: 1*control + 5*state + 1*switch (a scalar tensor)."""
-    return total_loss(loss_terms(model, xs, ys))
+    return total_loss(loss_terms(model, xs, ys, control_scale))
 
 
-def train_step(model, xs, ys, optimizer):
+def train_step(model, xs, ys, optimizer, control_scale=M.CONTROL_SCALE):
     """One update: loss, backward, clip to GRAD_CLIP, optimizer step.
     Returns the loss, its terms and the pre-clip grad norm as floats."""
     optimizer.zero_grad()
-    terms = loss_terms(model, xs, ys)
+    terms = loss_terms(model, xs, ys, control_scale)
     loss = total_loss(terms)
     loss.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
@@ -202,9 +216,13 @@ def load_resume(path, net, optimizer, scheduler):
     return ck["train_step"], ck["epoch"] - 1, ck.get("file", 0), has_schedule
 
 
-def write_config(out_dir, arch, args):
+def write_config(out_dir, arch, args, meta=None):
+    meta = meta or {}
     conf = dict(model=dict(family="gpt2", **arch),
-                scaling=dict(states_scale=list(M.STATES_SCALE), control_scale=M.CONTROL_SCALE, context=M.CONTEXT),
+                scaling=dict(states_scale=list(M.STATES_SCALE), control_scale=float(args.control_scale),
+                             context=int(args.context)),
+                data=dict(dt=float(meta.get("dt", 0.025)), plant="rig" if "rig_config" in meta else "ideal",
+                          rig_config=meta.get("rig_config")),
                 training=dict(vars(args), weight_decay=WEIGHT_DECAY, warmup_fraction=WARMUP_FRACTION,
                               grad_clip=GRAD_CLIP, loss_weights=LOSS_WEIGHTS))
     with open(os.path.join(out_dir, "config.yaml"), "w") as f:
@@ -223,6 +241,11 @@ def batches(files, args, first_epoch, first_file, world, ddp, rank):
             xs, ys = load_chunk(files[fi])
             feats = state_features(xs)
             keep = upright_mask(feats)
+            if args.max_x:
+                # trajectories whose cart went past the rig's watchdog are not imitated
+                peak = chunk_meta(files[fi]).get("peak_abs_x")
+                peak = xs[..., 0].abs().amax(1) if peak is None else torch.as_tensor(peak)
+                keep &= peak <= args.max_x
             data = WindowDataset(feats[keep], ys[keep], args.window, args.zero_dyn_steps)
             sampler = DistributedSampler(data, shuffle=True, seed=args.seed) if ddp else None
             if sampler is not None:
@@ -250,6 +273,14 @@ def run(args):
     torch.manual_seed(args.seed)
 
     files = chunk_files(args.data)
+    meta = chunk_meta(files[0])
+    rig = "rig_config" in meta
+    if args.control_scale is None:
+        args.control_scale = float(meta["v_limit"]) if rig else M.CONTROL_SCALE
+    if args.zero_dyn_steps is None:
+        args.zero_dyn_steps = int(meta.get("zero_dyn_steps", 50))
+    if args.context is None:
+        args.context = 25 if rig else M.CONTEXT
     arch = dict(M.DEFAULT_ARCH, n_layer=args.n_layer, n_embd=args.n_embd, n_head=args.n_head)
     net = M.build_model(arch).to(device).train()
     # GPT2's token embedding never gets a gradient (the model feeds
@@ -278,7 +309,7 @@ def run(args):
                     f"{optimizer.param_groups[0]['lr']:.3g}")
     if rank == 0:
         os.makedirs(args.out, exist_ok=True)
-        write_config(args.out, arch, args)
+        write_config(args.out, arch, args, meta)
         log(f"{len(files)} files of {per_file} trajectories, {total_steps} scheduled steps, "
             f"{M.count_parameters(net)} parameters, {device}, starting at step {step}")
         if args.wandb:
@@ -292,7 +323,7 @@ def run(args):
         if args.max_steps and step >= args.max_steps:
             break
         lr = optimizer.param_groups[0]["lr"]
-        rec = train_step(model, xb.to(device), yb.to(device), optimizer)
+        rec = train_step(model, xb.to(device), yb.to(device), optimizer, args.control_scale)
         scheduler.step()
         step += 1
         losses.append(rec["loss"])
@@ -327,7 +358,14 @@ def parse_args(argv=None):
     p.add_argument("--batch", type=int, default=64, help="global batch, split across DDP ranks")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--window", type=int, default=120, help="steps per training window")
-    p.add_argument("--zero-dyn-steps", type=int, default=50, help="passive prefix the window sampler favours")
+    p.add_argument("--zero-dyn-steps", type=int, default=None,
+                   help="passive prefix the window sampler favours (default: the data's own, 50 for legacy data)")
+    p.add_argument("--control-scale", type=float, default=None,
+                   help="command scale (default: the rig data's voltage limit, else model.CONTROL_SCALE = 10 N)")
+    p.add_argument("--context", type=int, default=None,
+                   help="inference window recorded in config.yaml (default 25 for rig data, else 50)")
+    p.add_argument("--max-x", type=float, default=0.0,
+                   help="drop trajectories whose cart went past this |x| (0.3 = the rig's watchdog; 0 = off)")
     p.add_argument("--save-every", type=int, default=200, help=f"checkpoint period before step {DENSE_SAVES_UNTIL}")
     p.add_argument("--keep-every", type=int, default=1000, help=f"checkpoint period from step {DENSE_SAVES_UNTIL}")
     p.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (0: run the epochs)")

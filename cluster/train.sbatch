@@ -22,4 +22,4 @@ export WANDB_MODE=${WANDB_MODE:-offline}
 python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
 OUT="${OUT:-$HOME/runs/cartpole_$(date +%Y%m%d_%H%M)}"
 torchrun --standalone --nproc_per_node=1 train.py --data "${DATA:-$HOME/data/cartpole_lqr}" --out "$OUT" \
-    --epochs 1 --batch 64 --lr 1e-4 --window 120 --save-every 200 --keep-every 1000 ${RESUME:+--resume "$RESUME"}
+    --epochs ${EPOCHS:-1} --batch 64 --lr 1e-4 --window 120 --save-every 200 --keep-every 1000 ${RESUME:+--resume "$RESUME"} ${TRAIN_ARGS}

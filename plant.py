@@ -229,3 +229,155 @@ def nearest_upright(theta):
     if torch.is_tensor(theta):
         return 2 * math.pi * torch.round(theta / (2 * math.pi))
     return 2 * math.pi * np.round(np.asarray(theta) / (2 * math.pi))
+
+
+# ==========================================================================
+# The realistic rig model: what the training data accounts for.
+#
+# The functions above are the ideal plant checkpoint 216696 was trained on
+# (force in, no friction, exact state).  Everything below is the rig as the
+# model will meet it, sampled per plant so one trained model covers a range:
+#
+#   command    motor VOLTS, clipped at cfg.v_limit, held over the control step
+#   motor      F = kf*V - (KV_BEMF + beq)*x_dot  (kf randomized, back-EMF drag)
+#   cart       effective inertia Jeq (cart + geared rotor) and viscous friction beq
+#   pivot      viscous friction bp on the pendulum
+#   delay      the new command takes effect `delay` x dt into the step; the
+#              previous one is still applied until then (0 = instant, 1 = one
+#              full step late, the rig's deterministic Rate Transition)
+#   sensing    encoder resolution on x and theta, velocities from the rig's
+#              second-order filter (setup_ip02_sip.m: 10 Hz, zeta 0.9)
+#
+# Not modelled: Coulomb friction, cable drag, track compliance, timing jitter.
+# ==========================================================================
+from dataclasses import dataclass, field
+
+K_EC = 1e-2 / 6.01 * 56 / (4 * 1024)        # m/count, cart encoder (22.75 um)
+K_EP = 2 * math.pi / (4 * 1024)             # rad/count, pendulum encoder
+FILTER_WC = 2 * math.pi * 10.0              # rad/s, velocity filter cut-off
+FILTER_ZETA = 0.9
+
+RIG_RANGES = {
+    #           Jeq [kg]       pole [kg]      pivot->CoG [m]  kf scale      beq [N.s/m]   bp [N.m.s/rad]   delay [steps]
+    "id":  dict(cart=(0.55, 0.85), pole=(0.09, 0.17), cog=(0.13, 0.23), kf=(0.8, 1.2), beq=(2.0, 7.0),
+                bp=(0.0, 0.001), delay=(0.0, 1.0)),
+    "ood": dict(cart=(0.40, 0.55), pole=(0.05, 0.09), cog=(0.08, 0.13), kf=(0.8, 1.2), beq=(2.0, 7.0),
+                bp=(0.0, 0.001), delay=(0.0, 1.0)),
+}
+RIG_NOMINAL = dict(cart=JEQ, pole=POLE_MASS, cog=POLE_COG, kf=1.0, beq=BEQ, bp=BP, delay=1.0)
+RIG_PARAMS = ("cart", "pole", "cog", "kf", "beq", "bp", "delay")
+
+
+@dataclass
+class RigConfig:
+    """What a realistic dataset (and the model trained on it) is built for.
+    dt and v_limit are fixed per model; the plant parameters are ranges."""
+    dt: float = 0.075               # s, control period
+    substep: float = 0.005          # s, integration and sensor-filter step
+    v_limit: float = 5.0            # V, actuator bound the model is trained for
+    sensor: bool = True             # quantized encoders + filtered velocities
+    ranges: dict = field(default_factory=lambda: {k: dict(v) for k, v in RIG_RANGES.items()})
+
+    @property
+    def n_sub(self):
+        return int(round(self.dt / self.substep))
+
+    def to_dict(self):
+        return dict(dt=self.dt, substep=self.substep, v_limit=self.v_limit, sensor=self.sensor, ranges=self.ranges)
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(**{k: d[k] for k in ("dt", "substep", "v_limit", "sensor", "ranges") if k in d})
+
+
+def sample_rig_systems(n, cfg=None, dist="id", rng=None):
+    """n plants: dict of float64 arrays keyed by RIG_PARAMS ('kf' is the scale
+    on FORCE_PER_VOLT, 'delay' a fraction of the control step)."""
+    rng = np.random if rng is None else rng
+    r = (cfg or RigConfig()).ranges[dist]
+    return {k: rng.uniform(*r[k], size=n) for k in RIG_PARAMS}
+
+
+def rig_tensors(systems, device="cpu"):
+    """The plant dict as float32 (B,) tensors; kf becomes N/V."""
+    t = {k: torch.as_tensor(np.asarray(systems[k], dtype=np.float32), device=device) for k in RIG_PARAMS}
+    t["kf"] = t["kf"] * FORCE_PER_VOLT
+    return t
+
+
+def deriv_rig(state, volts, p):
+    """d/dt state under motor voltage `volts` for plant tensors p (rig_tensors).
+    The gym cart-pole with the motor force and a viscous pivot torque -bp*th_dot."""
+    x_dot, theta, theta_dot = state[..., 1], state[..., 2], state[..., 3]
+    m_c, m_p, l = p["cart"], p["pole"], p["cog"]
+    force = p["kf"] * volts - (KV_BEMF + p["beq"]) * x_dot
+    cos_t, sin_t = torch.cos(theta), torch.sin(theta)
+    total = m_c + m_p
+    temp = (force + sin_t * l * m_p * theta_dot ** 2) / total
+    theta_acc = (G * sin_t - cos_t * temp - p["bp"] * theta_dot / (m_p * l)) / (
+        l * (4.0 / 3.0 - m_p * cos_t ** 2 / total))
+    x_acc = temp - m_p * l * theta_acc * cos_t / total
+    return torch.stack([x_dot, x_acc, theta_dot, theta_acc], dim=-1)
+
+
+def step_rig(state, v_prev, v_new, p, cfg, sensor=None):
+    """One control period.  v_prev is the command already on the amplifier,
+    v_new the one issued at the start of this step; v_new takes over after
+    round(delay * n_sub) substeps.  Both are clipped at cfg.v_limit.  With a
+    SensorFilter, it is advanced at every substep.  Returns the new state."""
+    n_sub = cfg.n_sub
+    h = cfg.dt / n_sub
+    v_prev = torch.clamp(v_prev, -cfg.v_limit, cfg.v_limit)
+    v_new = torch.clamp(v_new, -cfg.v_limit, cfg.v_limit)
+    switch_at = torch.round(p["delay"] * n_sub)
+    for i in range(n_sub):
+        v = torch.where(switch_at > i, v_prev, v_new)
+        k1 = deriv_rig(state, v, p)
+        k2 = deriv_rig(state + 0.5 * h * k1, v, p)
+        k3 = deriv_rig(state + 0.5 * h * k2, v, p)
+        k4 = deriv_rig(state + h * k3, v, p)
+        state = state + (h / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+        if sensor is not None:
+            sensor.update(state)
+    return state
+
+
+class SensorFilter:
+    """What the rig measures: encoder-quantized x and theta, and velocities from
+    the second-order filter H(s) = wc^2 s / (s^2 + 2 zeta wc s + wc^2) on the
+    quantized positions (setup_ip02_sip.m), discretized exactly at the substep.
+    The filter's group delay is about 2*zeta/wc = 29 ms."""
+
+    def __init__(self, state, cfg):
+        h = cfg.dt / cfg.n_sub
+        wc, z = FILTER_WC, FILTER_ZETA
+        A = torch.tensor([[0.0, 1.0], [-wc * wc, -2 * z * wc]], dtype=torch.float64)
+        Bc = torch.tensor([[0.0], [wc * wc]], dtype=torch.float64)
+        M_ = torch.zeros(3, 3, dtype=torch.float64)
+        M_[:2, :2], M_[:2, 2:] = A, Bc
+        E = torch.matrix_exp(M_ * h)
+        self.Ad = E[:2, :2].to(state.dtype).to(state.device)
+        self.Bd = E[:2, 2].to(state.dtype).to(state.device)
+        self.enabled = cfg.sensor
+        pos = self.quantize(state)
+        # filter state per channel (x, theta): [low-passed position, its rate]
+        self.f = torch.stack([pos, torch.zeros_like(pos)], dim=-1)      # (B, 2, 2)
+        self.state = state
+
+    @staticmethod
+    def quantize(state):
+        return torch.stack([torch.round(state[..., 0] / K_EC) * K_EC,
+                            torch.round(state[..., 2] / K_EP) * K_EP], dim=-1)
+
+    def update(self, state):
+        self.state = state
+        if self.enabled:
+            pos = self.quantize(state)
+            self.f = self.f @ self.Ad.T + pos.unsqueeze(-1) * self.Bd
+
+    def read(self):
+        """(B, 4) [x, x_dot, theta, theta_dot] as the rig would report them."""
+        if not self.enabled:
+            return self.state
+        pos = self.quantize(self.state)
+        return torch.stack([pos[..., 0], self.f[..., 0, 1], pos[..., 1], self.f[..., 1, 1]], dim=-1)

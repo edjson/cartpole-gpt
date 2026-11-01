@@ -245,6 +245,120 @@ def run_episodes(ctrl, cart_mass, pole_mass, pole_cog, ics, criterion="angle", t
 
 
 # --------------------------------------------------------------------------
+# the realistic rig plant: the model commands volts and sees sensor readings
+# --------------------------------------------------------------------------
+def run_rig_episodes(ctrl, systems, ics, cfg, criterion="angle", n_steps=400, hold_steps=167, device="cpu"):
+    """Close ctrl around plant.step_rig for B trials: the controller sees what
+    the rig's sensors report, its command is clipped at cfg.v_limit and takes
+    effect after each plant's delay.  Scored on the TRUE state, same columns
+    as run_episodes."""
+    batch = len(ics)
+    ctrl.reset(batch=batch)
+    p = plant.rig_tensors(systems, device)
+    state = torch.tensor(ics, dtype=torch.float32, device=device)
+    sensor = plant.SensorFilter(state, cfg)
+    v_amp = torch.zeros(batch, device=device)
+    true = np.zeros((batch, n_steps + 1, 4)); true[:, 0] = ics
+    volts = np.zeros((batch, n_steps))
+    t_ms = []
+    for step in range(n_steps):
+        obs = sensor.read().cpu().numpy().astype(np.float64)
+        t0 = time.perf_counter()
+        u, _ = ctrl.step(obs)
+        t_ms.append((time.perf_counter() - t0) * 1e3)
+        v_cmd = torch.as_tensor(np.reshape(np.asarray(u, dtype=np.float64), batch), dtype=torch.float32, device=device)
+        state = plant.step_rig(state, v_amp, v_cmd, p, cfg, sensor)
+        v_amp = torch.clamp(v_cmd, -cfg.v_limit, cfg.v_limit)
+        true[:, step + 1] = state.cpu().numpy()
+        volts[:, step] = v_amp.cpu().numpy()
+    rows = []
+    for i in range(batch):
+        dev = plant.angle_from_upright(true[i, 1:, 2])
+        up = dev < THETA_TOL
+        strict = up & (np.abs(true[i, 1:, 0]) < X_TOL) & (np.abs(true[i, 1:, 3]) < THETA_DOT_TOL)
+        def longest(m):
+            best = run = 0
+            for v in m:
+                run = run + 1 if v else 0
+                best = max(best, run)
+            return best
+        la, ls = longest(up), longest(strict)
+        hold = la if criterion == "angle" else ls
+        t_up = np.flatnonzero(up)
+        peak_x = float(np.abs(true[i, :, 0]).max())
+        rows.append({
+            "outcome": "success" if hold >= hold_steps else "timeout", "success": int(hold >= hold_steps),
+            "steps": n_steps, "duration_s": round(n_steps * cfg.dt, 3),
+            "reached_upright": int(t_up.size > 0),
+            "time_to_upright_s": round(float(t_up[0] + 1) * cfg.dt, 3) if t_up.size else "",
+            "longest_balance_steps": int(hold), "longest_balance_s": round(hold * cfg.dt, 3),
+            "peak_theta_dev_deg": round(math.degrees(float(dev.max())), 2), "peak_abs_x_m": round(peak_x, 3),
+            "control_effort": round(float((volts[i] ** 2).sum() * cfg.dt), 3),
+            "mean_infer_ms": round(float(np.mean(t_ms)), 2), "n_errors": 0,
+            "theta0_deg": round(math.degrees(ics[i, 2]), 2), "peak_abs_V": round(float(np.abs(volts[i]).max()), 2),
+            "sat_fraction": round(float((np.abs(volts[i]) >= cfg.v_limit - 1e-6).mean()), 3),
+            "hit_rail": int(peak_x > plant.TRACK_HALF), "x_watchdog": int(peak_x > plant.X_WATCHDOG),
+            "strict_success": int(ls >= hold_steps),
+        })
+    return rows
+
+
+def rig_trials(args, cfg):
+    """(systems dict, ics) for the rig plant: the nominal rig point or sampled
+    plants, each parameter overridable from the command line."""
+    rng = np.random.default_rng(args.seed)
+    offsets = ic_offsets(args.n)
+    if args.systems == "rig":
+        base = {k: np.array([v]) for k, v in plant.RIG_NOMINAL.items()}
+        base.update(cart=np.array([plant.JEQ]), pole=np.array([plant.PENDULUMS[args.pendulum]["mass"]]),
+                    cog=np.array([plant.PENDULUMS[args.pendulum]["cog"]]))
+    elif args.systems in ("id", "ood"):
+        base = plant.sample_rig_systems(args.n, cfg, args.systems, rng)
+    else:
+        raise SystemExit(f"--systems {args.systems} is not available for the rig plant (use rig, id or ood)")
+    n_plants = len(base["cart"])
+    systems = {k: np.repeat(v, len(offsets)) for k, v in base.items()}
+    for k in plant.RIG_PARAMS:
+        val = getattr(args, f"rig_{k}")
+        if val is not None:
+            systems[k] = np.full(n_plants * len(offsets), val)
+    return systems, initial_states(np.tile(offsets, n_plants))
+
+
+def main_rig(args, run_cfg):
+    rc = run_cfg.get("data", {}).get("rig_config") or {}
+    cfg = plant.RigConfig.from_dict(rc) if rc else plant.RigConfig()
+    if args.v_limit is not None:
+        cfg.v_limit = args.v_limit
+    if args.no_sensor:
+        cfg.sensor = False
+    device = args.device if args.backend == "torch" else "cpu"
+    ctrl = build_controller(args.backend, device, cfg.v_limit, args.checkpoint)
+    systems, ics = rig_trials(args, cfg)
+    n_steps, hold = int(round(args.episode_s / cfg.dt)), int(round(args.hold_s / cfg.dt))
+    print(f"rig plant: dt {cfg.dt} s, |V| <= {cfg.v_limit} V, sensors {'on' if cfg.sensor else 'off'}, "
+          f"{len(ics)} trials ({args.systems}), {n_steps} steps, hold {hold}, {args.criterion} criterion | overrides: "
+          + (", ".join(f"{k}={getattr(args, 'rig_' + k)}" for k in plant.RIG_PARAMS if getattr(args, 'rig_' + k) is not None) or "none"))
+    rows = []
+    size = args.max_batch or len(ics)
+    for a in range(0, len(ics), size):
+        sl = slice(a, a + size)
+        rows += run_rig_episodes(ctrl, {k: v[sl] for k, v in systems.items()}, ics[sl], cfg, args.criterion,
+                                 n_steps, hold, device)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS + [f"rig_{k}" for k in plant.RIG_PARAMS])
+        w.writeheader()
+        for i, r in enumerate(rows):
+            r = {"idx": i, "cartmass": float(systems["cart"][i]), "polemass": float(systems["pole"][i]),
+                 "polelength": float(systems["cog"][i]), **r, **{f"rig_{k}": float(systems[k][i]) for k in plant.RIG_PARAMS}}
+            w.writerow(r)
+            rows[i] = r
+    summarize(rows, args.criterion, hold, False, args.out, cfg.dt, cfg.v_limit)
+    return 0
+
+
+# --------------------------------------------------------------------------
 # in-context evaluation: the model against the expert, per context length
 # (the old test12ebonye_cartpole_noscale_RoPE_zerodyn.py)
 # --------------------------------------------------------------------------
@@ -402,29 +516,44 @@ def resolve_checkpoint(path):
     return max(found, key=lambda p: int(re.search(r"step(\d+)", os.path.basename(p)).group(1)))
 
 
-def build_controller(backend, device, u_limit, checkpoint=DEFAULT_CHECKPOINT, max_context=M.CONTEXT):
+def run_config(checkpoint):
+    """The run's config.yaml (written by train.py), or {} for older runs."""
+    path = checkpoint if os.path.isdir(checkpoint) else os.path.dirname(os.path.abspath(checkpoint))
+    path = os.path.join(path, "config.yaml")
+    if not os.path.exists(path):
+        return {}
+    import yaml
+    with open(path) as f:
+        return yaml.safe_load(f) or {}
+
+
+def build_controller(backend, device, u_limit, checkpoint=DEFAULT_CHECKPOINT, max_context=None, scaling=None):
     """backend 'torch' loads the checkpoint onto device; a .onnx path runs on
-    the CPU; a loaded model or a ready backend is used as is."""
+    the CPU; a loaded model or a ready backend is used as is.  The scaling
+    comes from the run's config.yaml when it has one (rig runs: volts / 5,
+    context 25), else model.py's constants (checkpoint 216696)."""
     if backend == "torch":
         backend = M.load_checkpoint(resolve_checkpoint(checkpoint), device)
-    cfg = C.ControllerConfig(backend=backend, states_scale=M.STATES_SCALE, control_scale=M.CONTROL_SCALE,
-                             max_context=max_context, u_limit=u_limit, device=device)
+    sc = scaling if scaling is not None else run_config(checkpoint).get("scaling", {})
+    cfg = C.ControllerConfig(backend=backend, states_scale=sc.get("states_scale", M.STATES_SCALE),
+                             control_scale=sc.get("control_scale", M.CONTROL_SCALE),
+                             max_context=max_context or sc.get("context", M.CONTEXT), u_limit=u_limit, device=device)
     return C.Controller(cfg)
 
 
-def summarize(rows, criterion, hold_steps, per_trial, out):
+def summarize(rows, criterion, hold_steps, per_trial, out, dt=plant.DT, v_ceiling=plant.V_CEILING):
     n = len(rows)
     counts = {k: sum(r[k] for r in rows) for k in ("success", "reached_upright", "strict_success", "hit_rail", "x_watchdog")}
-    print(f"\n=== summary ({n} trials, {criterion} criterion, hold {hold_steps} steps = {hold_steps * plant.DT:.1f} s) ===")
+    print(f"\n=== summary ({n} trials, {criterion} criterion, hold {hold_steps} steps = {hold_steps * dt:.1f} s) ===")
     for label, k in (("reached upright (any)", "reached_upright"), (f"SUCCESS ({criterion})", "success"),
                      ("strict success", "strict_success")):
         lo, hi = wilson_ci(counts[k], n)
         print(f"{label:22s}: {counts[k]}/{n} = {100 * counts[k] / n:.1f}%   (95% Wilson CI {100 * lo:.1f}-{100 * hi:.1f}%)")
     print(f"hit rail              : {counts['hit_rail']}/{n}    |x| > {plant.X_WATCHDOG} m (rig watchdog): {counts['x_watchdog']}/{n}")
-    print(f"peak |V|              : {max(r['peak_abs_V'] for r in rows):.1f} V (ceiling {plant.V_CEILING:.0f} V), "
+    print(f"peak |V|              : {max(r['peak_abs_V'] for r in rows):.1f} V (ceiling {v_ceiling:g} V), "
           f"saturated steps {100 * np.mean([r['sat_fraction'] for r in rows]):.1f}%")
     print(f"mean inference latency: {np.mean([r['mean_infer_ms'] for r in rows]):.1f} ms per "
-          f"{'trial' if per_trial else f'batched ({n})'} step (control period {1000 * plant.DT:.1f} ms)")
+          f"{'trial' if per_trial else f'batched ({n})'} step (control period {1000 * dt:.1f} ms)")
     print(f"results written       : {os.path.abspath(out)}")
 
 
@@ -452,13 +581,27 @@ def main(argv=None):
     p.add_argument("--out", default=os.path.join(ROOT, "data", "eval_results.csv"))
     p.add_argument("--render", action="store_true", help="pygame window of the first trial of each batch")
     p.add_argument("--per-trial", action="store_true", help="B = 1 loops, bit-faithful to the old per-episode loop")
+    p.add_argument("--max-batch", type=int, default=64,
+                   help="trials per batched rollout; keeps a desktop GPU responsive (0 = all at once, e.g. on an A100)")
     p.add_argument("--incontext", metavar="DIR", help="in-context mode: dir of expert.py test files "
                    "(test_{id,ood}_ctx{c}.npz); the model gets the expert's passive prefix of c steps as its "
                    "context and is scored against the expert per context length (the old test12 script)")
     p.add_argument("--dist", choices=("id", "ood"), default="id", help="in-context mode: which test set")
     p.add_argument("--contexts", type=int, nargs="+", default=list(INCONTEXT_CONTEXTS), help="in-context mode")
+    p.add_argument("--plant", choices=("auto", "ideal", "rig"), default="auto",
+                   help="rig: the realistic rig model (volts, friction, delay, sensors); auto: rig when the run "
+                        "was trained on rig data")
+    for k, help_ in (("cart", "cart inertia Jeq, kg"), ("pole", "pole mass, kg"), ("cog", "pivot to CoG, m"),
+                     ("kf", "motor strength, x nominal 1.7265 N/V"), ("beq", "cart friction, N.s/m"),
+                     ("bp", "pivot friction, N.m.s/rad"), ("delay", "actuation delay, fraction of a control step")):
+        p.add_argument(f"--{k}", dest=f"rig_{k}", type=float, default=None, help=f"rig plant: set {help_} for every trial")
+    p.add_argument("--v-limit", type=float, default=None, help="rig plant: voltage limit (default: the run's)")
+    p.add_argument("--no-sensor", action="store_true", help="rig plant: feed the true state instead of sensor readings")
     args = p.parse_args(argv)
 
+    run_cfg = run_config(args.checkpoint) if args.backend == "torch" else {}
+    if args.plant == "rig" or (args.plant == "auto" and run_cfg.get("data", {}).get("plant") == "rig"):
+        return main_rig(args, run_cfg)
     if args.incontext:
         return main_incontext(args)
 
@@ -475,7 +618,8 @@ def main(argv=None):
           f"{n_trials} trials ({args.systems}, {args.pendulum} pendulum), {kw['n_steps']} steps, hold {kw['hold_steps']}"
           f"{', per trial' if args.per_trial else ', batched'}")
 
-    batches = [slice(i, i + 1) for i in range(n_trials)] if args.per_trial else [slice(0, n_trials)]
+    size = 1 if args.per_trial else (args.max_batch or n_trials)
+    batches = [slice(i, min(i + size, n_trials)) for i in range(0, n_trials, size)]
     rows = []
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", newline="") as f:
