@@ -6,6 +6,8 @@
 #SBATCH --mem=32G
 #SBATCH --time=06:00:00
 #SBATCH --output=eval_%j.log
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=edisonggacc@gmail.com
 # Usage (from the repo root):
 #   CONDA_ENV=cartpole-gpt CKPT=~/data/runs/cartpole_1 DATA=~/data/cartpole_lqr sbatch cluster/eval.sbatch
 #   OLD=~/data/runs/old216696 ...      also evaluate a second checkpoint dir for comparison

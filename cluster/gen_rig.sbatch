@@ -6,6 +6,8 @@
 #SBATCH --time=08:00:00
 #SBATCH --array=0-8
 #SBATCH --output=gen_rig_%A_%a.log
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=edisonggacc@gmail.com
 # Usage (from the repo root):
 #   CONDA_ENV=cartpole-gpt DATA=~/data/cartpole_rig sbatch cluster/gen_rig.sbatch
 #

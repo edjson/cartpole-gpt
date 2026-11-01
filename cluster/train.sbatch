@@ -6,6 +6,8 @@
 #SBATCH --mem=48G
 #SBATCH --time=3-00:00:00
 #SBATCH --output=train_%j.log
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=edisonggacc@gmail.com
 # Usage: CONDA_ENV=cartpole-gpt DATA=/data/$USER/cartpole_lqr OUT=/data/$USER/runs/cartpole_1 sbatch cluster/train.sbatch
 
 # The checkpoint's recipe: 1 epoch over the dataset, 64 windows of 120 steps per

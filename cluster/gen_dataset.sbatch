@@ -6,6 +6,8 @@
 #SBATCH --mem=32G
 #SBATCH --time=1-00:00:00
 #SBATCH --output=gen_dataset_%j.log
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=edisonggacc@gmail.com
 # Usage: CONDA_ENV=cartpole-gpt DATA=/data/$USER/cartpole_lqr sbatch cluster/gen_dataset.sbatch
 
 # The checkpoint's dataset: 6400 files x 3000 trajectories x 560 steps at 25 ms,

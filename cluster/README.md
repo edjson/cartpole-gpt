@@ -1,6 +1,6 @@
 # Running on the cluster
 
-Two Slurm scripts, written for Pinnacles (the same partition and env name the
+Slurm scripts, written for Pinnacles (the same partition and env name the
 old `gen_dataset.sh` / `train.sh` used).  Set `REPO`, `DATA`, `OUT` to taste.
 
 ```bash
@@ -54,3 +54,6 @@ CONDA_ENV=cartpole-gpt DATA=~/data/cartpole_rig OUT=~/data/runs/rig_1 EPOCHS=2 \
 Or chain them: `sbatch --dependency=afterok:<array job id> ...` on the train command.  The trainer
 reads the voltage scale, passive prefix and control period from the data and records them, with a
 25-step context, in the run's config.yaml; eval.py and the rig tools take them from there.
+
+Every script emails `edisonggacc@gmail.com` when the job ends or fails (one email for a whole array).
+Change the `#SBATCH --mail-user` line, or override per job with `sbatch --mail-user=you@example.com ...`.

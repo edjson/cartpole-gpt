@@ -5,6 +5,8 @@
 #SBATCH --mem=16G
 #SBATCH --time=1-00:00:00
 #SBATCH --output=gen_dataset_cpu_%j.log
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=edisonggacc@gmail.com
 # Usage: CONDA_ENV=cartpole-gpt DATA=~/data/cartpole_lqr sbatch cluster/gen_dataset_cpu.sbatch
 
 # Same dataset as gen_dataset.sbatch, on CPU.  The expert's batch is small
