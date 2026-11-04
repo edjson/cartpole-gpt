@@ -20,6 +20,18 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#ifdef __MINGW32__
+/* MinGW fallbacks for names the ONNX Runtime header expects from MSVC (kept
+   from the 75 ms version).  If gcc reports another undeclared _Xxx_ name, add
+   it the same way. */
+#include <specstrings.h>
+#ifndef _stdcall
+#define _stdcall __stdcall
+#endif
+#ifndef _Frees_ptr_opt_
+#define _Frees_ptr_opt_
+#endif
+#endif
 #else
 #include <dlfcn.h>
 #include <time.h>
