@@ -193,13 +193,15 @@ def test_latency_script_runs(rig_dir):
 
 
 def _matlab_assignments(name):
-    """{NAME: rhs} for every top-level 'NAME = expr;' line of a rig/*.m script, comments stripped."""
+    """{NAME: rhs} for the first 'NAME = expr;' line of each name in a rig/*.m
+    script, comments stripped (later ones sit in branches, e.g. the volts
+    model's V_LIMIT in setup_transformer.m)."""
     out = {}
     with open(os.path.join(ROOT, "rig", name)) as f:
         for line in f:
             m = re.match(r"([A-Za-z_]\w*)\s*=\s*(.+?);\s*$", line.split("%", 1)[0].strip())
             if m:
-                out[m.group(1)] = m.group(2)
+                out.setdefault(m.group(1), m.group(2))
     return out
 
 
@@ -208,9 +210,13 @@ def test_rig_sources_agree_with_the_contract():
     make_ref.py: the MATLAB side cannot run on this machine, so at least its numbers are pinned."""
     with open(os.path.join(ROOT, "rig", "ort_ctrl.c")) as f:
         c = f.read()
-    defs = dict(re.findall(r"#define\s+(\w+)\s+([\d.]+)", c))
+    assert '#include "ort_ctrl_config.h"' in c and not re.search(r"#define\s+(MAX_CTX|U_SCALE|U_CLIP)\b", c)
+    with open(os.path.join(ROOT, "rig", "ort_ctrl_config.h")) as f:       # the committed default: 216696
+        defs = dict(re.findall(r"#define\s+(\w+)\s+([\d.]+)", f.read()))
     assert float(defs["MAX_CTX"]) == M.CONTEXT and float(defs["U_SCALE"]) == M.CONTROL_SCALE
-    assert float(defs["U_CLIP"]) == make_ref.U_LIMIT
+    assert float(defs["U_CLIP"]) == make_ref.U_LIMIT and float(defs["CTRL_TS"]) == plant.DT
+    mc = _matlab_assignments("model_config.m")
+    assert mc["MODEL_OUTPUT"] == "'force'" and float(mc["CTRL_TS"]) == plant.DT and float(mc["U_LIMIT"]) == make_ref.U_LIMIT
     scale = re.search(r"S_SCALE\[NS\] = \{([^}]*)\}", c).group(1)
     assert tuple(float(v.strip().rstrip("f")) for v in scale.split(",")) == M.STATES_SCALE
 
@@ -218,7 +224,7 @@ def test_rig_sources_agree_with_the_contract():
                    Kt=plant.KT, Km=plant.KM, Beq=plant.BEQ, VMAX_AMP=plant.V_MAX_AMP, VMAX_DAC=plant.V_MAX_DAC,
                    K_AMP=1.0)
     setup = _matlab_assignments("setup_transformer.m")
-    assert float(setup["CTRL_TS"]) == plant.DT and float(setup["U_LIMIT"]) == make_ref.U_LIMIT
+    assert "CTRL_TS" not in setup and "U_LIMIT" not in setup         # both come from model_config.m
     assert eval(setup["F_TO_V"], {}, quanser) == pytest.approx(1 / plant.FORCE_PER_VOLT)
     assert eval(setup["KV_COMP"], dict(quanser, F_TO_V=1 / plant.FORCE_PER_VOLT), quanser) == \
         pytest.approx((plant.KV_BEMF + plant.BEQ) / plant.FORCE_PER_VOLT)          # back-EMF + friction
@@ -226,15 +232,19 @@ def test_rig_sources_agree_with_the_contract():
     assert setup["ARM"] == "0" and setup["ALPHA_LIM_ENABLE"] == "0"
 
     with open(os.path.join(ROOT, "rig", "build_ort_ctrl.m")) as f:
-        assert re.search(r"SampleTime\s*=\s*\[0\.025 0\]", f.read())
-    for name in ("test_ort_ctrl.m", "test_rate_lag.m"):
-        assert float(_matlab_assignments(name)["CTRL_TS"]) == plant.DT
+        build = f.read()
+    assert re.search(r"SampleTime\s*=\s*\[CTRL_TS 0\]", build) and "model_config;" in build
+    for name in ("test_ort_ctrl.m", "test_rate_lag.m", "setup_transformer.m"):
+        with open(os.path.join(ROOT, "rig", name)) as f:
+            assert "model_config;" in f.read(), name
     lag = _matlab_assignments("test_rate_lag.m")
     wiring = _matlab_assignments("add_transformer.m")
     assert lag["BASE_TS"] == wiring["BASE_TS"]
-    assert float(lag["CTRL_TS"]) / float(lag["BASE_TS"]) == pytest.approx(10)
+    for ts in (0.025, 0.075):                                        # both periods are whole multiples of the base step
+        assert ts / float(lag["BASE_TS"]) == pytest.approx(round(ts / float(lag["BASE_TS"])))
     with open(os.path.join(ROOT, "rig", "add_transformer.m")) as f:
-        assert "'Deterministic', 'off'" in f.read()
+        wiring_src = f.read()
+    assert "'Deterministic', 'off'" in wiring_src and "'Deterministic', 'on'" in wiring_src   # force / volts
 
     native = os.path.join(ROOT, "rig", "native_onnx_block")
     with open(os.path.join(native, "decode_fcn.m")) as f:
@@ -243,3 +253,49 @@ def test_rig_sources_agree_with_the_contract():
     with open(os.path.join(native, "feature_fcn.m")) as f:
         feature = f.read()
     assert f"/ single({M.STATES_SCALE[1]:g})" in feature and f"/ single({M.STATES_SCALE[4]:g})" in feature
+
+
+
+# ---- a model trained on the realistic rig model: volts, 75 ms, context 25 ----------
+def test_volts_model_sfunction_parity(tmp_path):
+    """A tiny model trained on rig data, exported with its settings, run through
+    ort_ctrl.c compiled with its ort_ctrl_config.h, against controller.py on the
+    same sensor readings.  This is the rig path for the new models."""
+    if shutil.which("gcc") is None or not os.path.isdir(os.path.join(ORT_DIR, "include")):
+        pytest.skip("gcc or ONNX Runtime missing")
+    import expert
+    import train
+    from rig import model_settings
+    data, run, rig_dir = tmp_path / "data", tmp_path / "run", tmp_path / "rig"
+    expert.main(["--expert", "rig", "--out", str(data), "--smoke", "--device", "cpu"])
+    train.main(["--data", str(data), "--out", str(run), "--device", "cpu", "--workers", "0", "--batch", "4",
+                "--max-steps", "2", "--n-layer", "2", "--n-embd", "64", "--n-head", "4"])
+    ck = next(p for p in run.iterdir() if p.name.startswith("checkpoint_"))
+    rig_dir.mkdir()
+    onnx = rig_dir / "cartpole_transformer.onnx"
+    assert export_onnx.main(["--checkpoint", str(ck), "--out", str(onnx), "--legacy", ""]) == 0
+    settings = model_settings.load(str(rig_dir))
+    assert settings == dict(output="volts", ctrl_ts=0.075, context=25, u_scale=5.0, u_clip=5.0)
+    with open(rig_dir / "ort_ctrl_config.h") as f:
+        assert "MODEL_OUTPUT_VOLTS" in f.read()
+    # the rig folder holds the sources next to the model's header, as on the rig PC
+    for name in ("ort_ctrl.c", "ort_ctrl.h"):
+        shutil.copy(os.path.join(ROOT, "rig", name), rig_dir / name)
+    states, controls = make_ref.rollout(str(onnx), 120, settings=settings)
+    so = rig_dir / "libortctrl.so"
+    subprocess.run(["gcc", "-O2", "-Wall", "-fPIC", "-shared", "-I", str(rig_dir), "-I", os.path.join(ORT_DIR, "include"),
+                    str(rig_dir / "ort_ctrl.c"), "-o", str(so), "-ldl", "-lm"], check=True)
+    os.symlink(os.path.join(ORT_DIR, "lib", "libonnxruntime.so"), rig_dir / "libonnxruntime.so")
+    lib = ctypes.CDLL(str(so))
+    lib.ort_ctrl_start.argtypes = [ctypes.c_char_p, ctypes.c_double, ctypes.c_double]
+    lib.ort_ctrl_step.argtypes = [ctypes.c_double] * 5 + [ctypes.POINTER(ctypes.c_double)] * 3
+    lib.ort_ctrl_start(str(rig_dir).encode(), 0.0, 0.0)
+    try:
+        out = _c_steps(lib, states)
+    finally:
+        lib.ort_ctrl_term()
+    du = np.abs(out[:, 0] - controls[:, 0])
+    print(f"\nvolts model, C vs Python (ONNX): max|du| {du.max():.2e} V, peak |V| {np.abs(controls[:, 0]).max():.2f}")
+    assert du.max() < U_TOL and np.array_equal(out[:, 1], controls[:, 1])
+    assert np.array_equal(out[:, 2], np.minimum(np.arange(1, len(states) + 1), 25))   # window capped at 25
+    assert np.abs(out[:, 0]).max() <= 5.0 + 1e-9

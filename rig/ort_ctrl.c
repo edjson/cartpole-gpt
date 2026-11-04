@@ -28,13 +28,15 @@
 #include "onnxruntime_c_api.h"
 #include "ort_ctrl.h"
 
-#define MAX_CTX 50      /* context length in steps (1.25 s at 25 ms), model.CONTEXT */
+/* MAX_CTX, U_SCALE, U_CLIP and CTRL_TS come from the exported model
+   (rig/export_onnx.py writes ort_ctrl_config.h next to the .onnx): 50 steps,
+   10 N, 50 N, 25 ms for checkpoint 216696; for a rig-trained model the
+   command is volts (scale and clamp = its voltage limit) at its own period. */
+#include "ort_ctrl_config.h"
 #define NS 5            /* state features: x, x_dot/2, cos, sin, theta_dot/25 */
-#define NC 2            /* control features: u/10, mode+1 */
+#define NC 2            /* control features: u/U_SCALE, mode+1 */
 #define NM 3            /* switch logits */
-#define U_SCALE 10.0    /* control head scale, newtons (model.CONTROL_SCALE) */
-#define U_CLIP 50.0     /* |u| clamp, newtons (controller u_limit) */
-#define SLOW_MS 20.0    /* log a step that eats 80% of the 25 ms period */
+#define SLOW_MS (800.0 * CTRL_TS)   /* log a step that eats 80% of the control period */
 #define PATH_LEN 1024
 
 typedef const OrtApiBase *(ORT_API_CALL *GetApiBaseFn)(void);
@@ -49,7 +51,7 @@ static int g_err = 0;
 static char g_log[PATH_LEN] = "ort_ctrl.log";
 
 static double g_S[MAX_CTX][4];   /* raw states [x, x_dot, theta, theta_dot] */
-static double g_C[MAX_CTX][2];   /* raw controls [u (N), mode]; row i = control taken at state i */
+static double g_C[MAX_CTX][2];   /* raw controls [u (N or V), mode]; row i = control taken at state i */
 static int g_n = 0;              /* states currently in the window */
 static float g_in_s[MAX_CTX * NS];
 static float g_in_c[MAX_CTX * NC];

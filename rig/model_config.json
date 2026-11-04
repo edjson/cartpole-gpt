@@ -1,0 +1,7 @@
+{
+  "output": "force",
+  "ctrl_ts": 0.025,
+  "context": 50,
+  "u_scale": 10.0,
+  "u_clip": 50.0
+}

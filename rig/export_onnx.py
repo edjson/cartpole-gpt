@@ -34,6 +34,7 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import model as M  # noqa: E402
+from rig import model_settings  # noqa: E402
 
 DEFAULT_CKPT = os.path.join(ROOT, "models", "44fa9c62_step216696", "checkpoint_epoch1_step216696.pt")
 DEFAULT_OUT = os.path.join(ROOT, "rig", "cartpole_transformer.onnx")
@@ -112,13 +113,17 @@ def verify(model, path, legacy=None, lengths=VERIFY_LENGTHS, batches=VERIFY_BATC
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="export checkpoint 216696 (or another) to ONNX and verify it")
-    p.add_argument("--checkpoint", default=DEFAULT_CKPT)
+    p.add_argument("--checkpoint", default=DEFAULT_CKPT, help=".pt file or run dir (its highest-step checkpoint)")
     p.add_argument("--out", default=DEFAULT_OUT)
     p.add_argument("--exporter", choices=EXPORTERS, default="torchscript")
     p.add_argument("--legacy", default=LEGACY_ONNX if os.path.exists(LEGACY_ONNX) else None,
                    help="legacy ONNX to compare against (default: the archived export, when present)")
     args = p.parse_args(argv)
 
+    if os.path.isdir(args.checkpoint):                  # a run dir: its highest-step checkpoint
+        import glob, re
+        found = glob.glob(os.path.join(args.checkpoint, "checkpoint_*step*.pt"))
+        args.checkpoint = max(found, key=lambda p: int(re.search(r"step(\d+)", os.path.basename(p)).group(1)))
     model = M.load_checkpoint(args.checkpoint, "cpu")
     secs = export(model, args.out, args.exporter)
     print(f"{args.exporter}: wrote {args.out} ({os.path.getsize(args.out) / 1e6:.1f} MB) in {secs:.1f} s")
@@ -129,6 +134,12 @@ def main(argv=None):
     print(f"worst: vs torch {worst_torch:.2e}, vs legacy {worst_legacy:.2e}")
     ok = worst_torch < TOL and not worst_legacy > TOL      # nan when there is no legacy file
     print("VERIFIED" if ok else "MISMATCH: do not put this file on the rig")
+    if ok:
+        settings = model_settings.from_run(args.checkpoint)
+        model_settings.write_all(settings, os.path.dirname(os.path.abspath(args.out)))
+        print(f"model settings ({settings['output']}, {settings['ctrl_ts'] * 1000:g} ms, context {settings['context']}, "
+              f"scale {settings['u_scale']:g}, clamp {settings['u_clip']:g}) -> ort_ctrl_config.h, model_config.m, "
+              f"model_config.json in {os.path.dirname(os.path.abspath(args.out))}")
     return 0 if ok else 1
 
 

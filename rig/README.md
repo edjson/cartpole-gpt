@@ -24,6 +24,26 @@ it step by step before anything drives a motor.
 compiles `ort_ctrl.c` with gcc against an extracted ONNX Runtime release and
 drives it through ctypes next to `controller.Controller`.
 
+## Which model: force or volts
+
+Every model is exported with its own settings (`rig/export_onnx.py` writes `ort_ctrl_config.h`,
+`model_config.m` and `model_config.json` next to the `.onnx`), and every script below reads them, so
+the steps are the same for both kinds. What changes:
+
+| | force models (216696, the ideal-world retrain) | volts models (trained with `--expert rig`) |
+|---|---|---|
+| period | 25 ms | the run's `--dt` (75 ms) |
+| context | 50 steps | 25 steps |
+| command | cart force, N; the diagram converts it with `F_TO_V` and `KV_COMP` (friction compensated) | motor volts, straight to the amplifier, no conversion |
+| voltage limit | `V_LIMIT` in `setup_transformer.m` (10 V; 5 V for first runs) | the model's own limit (5 V), set automatically |
+| output Rate Transition | data integrity only: no delay (`test_rate_lag.m` expects about 0.1 step) | deterministic: exactly one step, inside the model's trained 0-1 step (`test_rate_lag.m` expects 1.00) |
+| latency budget | 25 ms | 75 ms |
+| friction measurement | needed: `KV_COMP` cancels it | not needed for the controller (it was trained on 2-7 N.s/m); still worth knowing |
+
+Switching models means exporting the new checkpoint into this folder, then rebuilding
+(`build_ort_ctrl`) and rewiring (`setup_transformer; add_transformer`): the S-function's window and
+scale are compiled in. `rig/native_onnx_block/` is written for the force model only.
+
 ## What the rig PC needs
 
 * MATLAB, Simulink, QUARC and a C compiler set up for MEX (`mex -setup C`;
@@ -48,6 +68,10 @@ drives it through ctypes next to `controller.Controller`.
 Each step has a printed verdict.  Do not go on to the next step without it.
 
 ### 1. Dev box: export and reference
+
+For a volts model, point the export at its run (the highest-step checkpoint is used):
+`.venv/bin/python rig/export_onnx.py --checkpoint models/rig_1 --legacy ""` (the legacy comparison only
+applies to checkpoint 216696). The commands below are the same for both kinds.
 
 ```bash
 .venv/bin/python rig/export_onnx.py        # rig/cartpole_transformer.onnx, must end with VERIFIED

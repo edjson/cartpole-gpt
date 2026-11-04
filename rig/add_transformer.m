@@ -2,23 +2,26 @@
 % Leaves ip02_transformer open and UNSAVED.  Look it over, then: save_system('ip02_transformer')
 %
 % Signal path, left to right:
-%   [xc; alpha; xc_dot; alpha_dot] (base rate) -> RT to 25 ms (fast -> slow, ZOH) -> alpha sign
-%   -> Demux -> sfun_ort_ctrl(x, x_dot, theta, theta_dot, ARM) -> u (N), mode, status
-%   u -> RT to base rate (slow -> fast, data integrity only) -> F_TO_V -> + KV_COMP * xc_dot
-%   -> saturation +-V_LIMIT -> Amplifier Voltage Limit (the block the LQR used to drive)
+%   [xc; alpha; xc_dot; alpha_dot] (base rate) -> RT to the control rate (fast -> slow, ZOH)
+%   -> alpha sign -> Demux -> sfun_ort_ctrl(x, x_dot, theta, theta_dot, ARM) -> u, mode, status
+% then, by MODEL_OUTPUT (model_config.m, written by export_onnx.py for the model):
+%   'force'  u (N) -> RT to base rate (data integrity only) -> F_TO_V -> + KV_COMP * xc_dot
+%            -> saturation +-V_LIMIT -> Amplifier Voltage Limit (the block the LQR used to drive)
+%   'volts'  u (V) -> RT to base rate (DETERMINISTIC) -> saturation +-V_LIMIT -> Amplifier Voltage Limit
 %
-% Rate transitions.  The 25 ms data has NO actuation delay: the force chosen at
-% state k acts from state k on.  The slow -> fast block is therefore NOT
-% deterministic - a deterministic one is a unit delay at the slow rate, the
-% full-period delay the 75 ms wiring wanted.  With data integrity only, the
-% base-rate task picks the new force up as soon as the 25 ms task has finished
-% computing it: the inference time, rounded up to a base step.  The force ->
-% volts conversion runs at the base rate so the back-EMF term uses the live
-% cart speed.  test_rate_lag.m measures what the two blocks do in simulation;
-% README.md says how to check it on the target.
+% Rate transitions.  A force model's data (25 ms) has NO actuation delay: the
+% force chosen at state k acts from state k on, so its slow -> fast block is
+% not deterministic (a deterministic one is a unit delay at the slow rate);
+% the base-rate task picks the new force up as soon as the controller has
+% computed it, and the force -> volts conversion runs at the base rate so the
+% back-EMF term uses the live cart speed.  A volts model was trained with a
+% delay of 0 to 1 control step, so it gets the deterministic block: exactly one
+% step, inside its range, and the same on every run.  test_rate_lag.m measures
+% what the blocks do in simulation; README.md says how to check it on the target.
+if ~exist('MODEL_OUTPUT', 'var'), model_config; end           % normally set by setup_transformer.m
 src = 'ip02_quick_start_hardwareSuccess';
 mdl = 'ip02_transformer';
-BASE_TS = 0.0025;                                           % CTRL_TS (0.025) must be a whole multiple of it
+BASE_TS = 0.0025;                                           % CTRL_TS (25 or 75 ms) must be a whole multiple of it
 if bdIsLoaded(mdl), close_system(mdl, 0); end
 copyfile([src '.slx'], [mdl '.slx'], 'f');
 try
@@ -52,9 +55,9 @@ armIn = add_block('simulink/Sources/Constant', [getfullname(plt) '/ARM'], 'Value
     'SampleTime', num2str(BASE_TS), 'Position', [sp(1) - 110, sp(4) + 20, sp(1) - 50, sp(4) + 50]);
 add_line(getfullname(plt), P(armIn).Outport(1), P(sw).Inport(2));
 
-% 3. measured states -> 25 ms -> alpha sign -> controller
+% 3. measured states -> control rate -> alpha sign -> controller
 mux1 = h(226);                                              % [xc; alpha; xc_dot; alpha_dot]
-rtIn = add_block('simulink/Signal Attributes/Rate Transition', [mdl '/RT to 25ms'], ...
+rtIn = add_block('simulink/Signal Attributes/Rate Transition', [mdl '/RT to control rate'], ...
     'OutPortSampleTime', 'CTRL_TS', 'Position', at(0, 0)); % fast -> slow: a protected zero-order hold
 sgn = add_block('simulink/Math Operations/Gain', [mdl '/alpha sign'], ...
     'Gain', '[1; SIGN_ALPHA; 1; SIGN_ALPHA]', 'Multiplication', 'Element-wise(K.*u)', 'Position', at(1, 0));
@@ -73,25 +76,41 @@ add_line(mdl, P(dmx).Outport(2), P(ctl).Inport(3));        % theta
 add_line(mdl, P(dmx).Outport(4), P(ctl).Inport(4));        % theta_dot
 add_line(mdl, P(arm).Outport(1), P(ctl).Inport(5));        % enable
 
-% 4. force (N) -> volts at the base rate, with no control-step delay.  The
-% Rate Transition's initial output (default 0) is 0 N until the first result.
-rtOut = add_block('simulink/Signal Attributes/Rate Transition', [mdl '/RT to base rate'], ...
-    'OutPortSampleTime', num2str(BASE_TS), 'Integrity', 'on', 'Deterministic', 'off', ...
-    'Position', at(4, 0));
-f2v = add_block('simulink/Math Operations/Gain', [mdl '/F to V'], 'Gain', 'F_TO_V', 'Position', at(5, 0));
-dmxF = add_block('simulink/Signal Routing/Demux', [mdl '/Demux X fast'], 'Outputs', '4', 'Position', at(4, 1));
-kv = add_block('simulink/Math Operations/Gain', [mdl '/drag comp'], 'Gain', 'KV_COMP', 'Position', at(5, 1));
-sm = add_block('simulink/Math Operations/Sum', [mdl '/F to V sum'], 'Inputs', '++', 'Position', at(6, 0));
-sat = add_block('simulink/Discontinuities/Saturation', [mdl '/V limit'], ...
-    'UpperLimit', 'V_LIMIT', 'LowerLimit', '-V_LIMIT', 'Position', at(7, 0));
-add_line(mdl, P(ctl).Outport(1), P(rtOut).Inport(1));
-add_line(mdl, P(rtOut).Outport(1), P(f2v).Inport(1));
-add_line(mdl, P(f2v).Outport(1), P(sm).Inport(1));
-add_line(mdl, P(mux1).Outport(1), P(dmxF).Inport(1));
-add_line(mdl, P(dmxF).Outport(3), P(kv).Inport(1));        % xc_dot at the base rate
-add_line(mdl, P(kv).Outport(1), P(sm).Inport(2));
-add_line(mdl, P(sm).Outport(1), P(sat).Inport(1));
-add_line(mdl, P(sat).Outport(1), P(lim).Inport(1));
+% 4. the command to the amplifier.
+if strcmp(MODEL_OUTPUT, 'volts')
+    % A volts model was trained with an actuation delay of 0 to 1 control
+    % step, so the deterministic Rate Transition (exactly one step: the volts
+    % chosen at step k act over step k+1, initial output 0 V) is inside its
+    % training range and the same on every run.  No force -> volts stage.
+    rtOut = add_block('simulink/Signal Attributes/Rate Transition', [mdl '/RT to base rate'], ...
+        'OutPortSampleTime', num2str(BASE_TS), 'Integrity', 'on', 'Deterministic', 'on', ...
+        'InitialCondition', '0', 'Position', at(4, 0));
+    sat = add_block('simulink/Discontinuities/Saturation', [mdl '/V limit'], ...
+        'UpperLimit', 'V_LIMIT', 'LowerLimit', '-V_LIMIT', 'Position', at(7, 0));
+    add_line(mdl, P(ctl).Outport(1), P(rtOut).Inport(1));
+    add_line(mdl, P(rtOut).Outport(1), P(sat).Inport(1));
+    add_line(mdl, P(sat).Outport(1), P(lim).Inport(1));
+else
+    % force (N) -> volts at the base rate, with no control-step delay.  The
+    % Rate Transition's initial output (default 0) is 0 N until the first result.
+    rtOut = add_block('simulink/Signal Attributes/Rate Transition', [mdl '/RT to base rate'], ...
+        'OutPortSampleTime', num2str(BASE_TS), 'Integrity', 'on', 'Deterministic', 'off', ...
+        'Position', at(4, 0));
+    f2v = add_block('simulink/Math Operations/Gain', [mdl '/F to V'], 'Gain', 'F_TO_V', 'Position', at(5, 0));
+    dmxF = add_block('simulink/Signal Routing/Demux', [mdl '/Demux X fast'], 'Outputs', '4', 'Position', at(4, 1));
+    kv = add_block('simulink/Math Operations/Gain', [mdl '/drag comp'], 'Gain', 'KV_COMP', 'Position', at(5, 1));
+    sm = add_block('simulink/Math Operations/Sum', [mdl '/F to V sum'], 'Inputs', '++', 'Position', at(6, 0));
+    sat = add_block('simulink/Discontinuities/Saturation', [mdl '/V limit'], ...
+        'UpperLimit', 'V_LIMIT', 'LowerLimit', '-V_LIMIT', 'Position', at(7, 0));
+    add_line(mdl, P(ctl).Outport(1), P(rtOut).Inport(1));
+    add_line(mdl, P(rtOut).Outport(1), P(f2v).Inport(1));
+    add_line(mdl, P(f2v).Outport(1), P(sm).Inport(1));
+    add_line(mdl, P(mux1).Outport(1), P(dmxF).Inport(1));
+    add_line(mdl, P(dmxF).Outport(3), P(kv).Inport(1));        % xc_dot at the base rate
+    add_line(mdl, P(kv).Outport(1), P(sm).Inport(2));
+    add_line(mdl, P(sm).Outport(1), P(sat).Inport(1));
+    add_line(mdl, P(sat).Outport(1), P(lim).Inport(1));
+end
 
 % 5. watch it, and stop the model if the block reports an error
 mx = add_block('simulink/Signal Routing/Mux', [mdl '/Mux ctrl'], 'Inputs', '3', 'Position', at(4, 2));
