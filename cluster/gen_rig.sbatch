@@ -20,6 +20,8 @@
 # seed, so tasks are independent.  Fit the array to your job limit
 # (sacctmgr show qos format=name,maxsubmitpu): --array=0-3 (default) is about
 # 4.5 h per task, --array=0-1 about 9 h, --array=0-0 one job of about 18 h.
+# Files are compressed (100 GB for 6400) and --skip-existing keeps complete
+# files, so resubmitting after a failure only fills in what is missing.
 eval "$(conda shell.bash hook)"
 conda activate "${CONDA_ENV:-cartpole-gpt}"
 # a module loaded in the submitting shell (spack python-venv, ...) can put its own
@@ -45,7 +47,7 @@ COUNT=$(( N_TRAIN - FIRST < PER_TASK ? N_TRAIN - FIRST : PER_TASK ))
 python -c "import torch; print('torch', torch.__version__, 'threads', torch.get_num_threads())"
 echo "task $TASK of $TASKS: training files $FIRST .. $((FIRST + COUNT - 1))"
 if [ "$TASK" -eq $((TASKS - 1)) ]; then
-    python expert.py $COMMON --n-train $COUNT --first-file $FIRST          # last task: + the test sets
+    python expert.py $COMMON --n-train $COUNT --first-file $FIRST --skip-existing   # last task: + the test sets
 else
-    python expert.py $COMMON --n-train $COUNT --first-file $FIRST --no-tests
+    python expert.py $COMMON --n-train $COUNT --first-file $FIRST --no-tests --skip-existing
 fi

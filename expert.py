@@ -546,20 +546,34 @@ def generate(expert, systems, ics, n_steps, zero_dyn_steps, noise, device="cpu",
     return cls(cm, pm, pl).rollout(x0, n_steps, zero_dyn_steps, noise)
 
 
-def write_npz(path, expert, systems, ics, n_steps, zero_dyn_steps, noise, device, cfg=None):
+def npz_ok(path):
+    """True when path is a complete, loadable dataset file (a job killed while
+    writing leaves a truncated one)."""
+    try:
+        with np.load(path) as d:
+            return d["xs"].shape[0] > 0 and d["ys"].shape[0] == d["xs"].shape[0]
+    except Exception:
+        return False
+
+
+def write_npz(path, expert, systems, ics, n_steps, zero_dyn_steps, noise, device, cfg=None, keep_true=True):
     t0 = time.perf_counter()
     xs, ys, ok = generate(expert, systems, ics, n_steps, zero_dyn_steps, noise, device, cfg)
     meta = dict(zero_dyn_steps=zero_dyn_steps, expert=expert, expert_ok=ok.cpu().numpy())
     if expert == "rig":
         true = generate.true_states.cpu().numpy()
-        meta.update(dt=cfg.dt, v_limit=cfg.v_limit, rig_config=json.dumps(cfg.to_dict()), xs_true=true,
+        if keep_true:                                  # test files: evaluation compares against the truth
+            meta["xs_true"] = true
+        meta.update(dt=cfg.dt, v_limit=cfg.v_limit, rig_config=json.dumps(cfg.to_dict()),
                     peak_abs_x=np.abs(true[..., 0]).max(1), cart_mass=np.asarray(systems["cart"]),
                     pole_mass=np.asarray(systems["pole"]), pole_cog=np.asarray(systems["cog"]),
                     **{f"rig_{k}": np.asarray(systems[k]) for k in plant.RIG_PARAMS})
     else:
         cm, pm, pl = (np.asarray(v, dtype=np.float64) for v in systems)
         meta.update(dt=DT, cart_mass=cm, pole_mass=pm, pole_cog=pl)
-    np.savez(path, xs=xs.cpu().numpy(), ys=ys.cpu().numpy(), **meta)
+    # rig data is compressed: 15.6 MB per training file instead of 36 (the full set is 100 GB, not 231)
+    save = np.savez_compressed if expert == "rig" else np.savez
+    save(path, xs=xs.cpu().numpy(), ys=ys.cpu().numpy(), **meta)
     print(f"{path}: {xs.shape[0]} trajectories, {int(ok.sum())} with {expert} labels, "
           f"{time.perf_counter() - t0:.1f} s", flush=True)
 
@@ -584,6 +598,8 @@ def main(argv=None):
     p.add_argument("--first-file", type=int, default=0,
                    help="rig only: index of the first training file, for splitting generation across jobs")
     p.add_argument("--no-tests", action="store_true", help="skip the test files (array jobs other than one)")
+    p.add_argument("--skip-existing", action="store_true",
+                   help="keep files that already exist and load; rewrite missing or truncated ones")
     p.add_argument("--tests-only", action="store_true",
                    help="write only the test files; the training files' random draws are still made (not "
                         "simulated), so the test sets equal those of the full run with the same seed")
@@ -606,9 +622,11 @@ def main(argv=None):
             torch.manual_seed(a.seed * 1_000_003 + i)
         systems = draw(a.batch, "id")
         ics = sample_ics(a.batch)
+        path = os.path.join(a.out, f"batch_{i}.npz")
+        if a.skip_existing and npz_ok(path):
+            continue
         if not a.tests_only:
-            write_npz(os.path.join(a.out, f"batch_{i}.npz"), a.expert, systems, ics,
-                      steps, prefix, STAB_NOISE, a.device, cfg)
+            write_npz(path, a.expert, systems, ics, steps, prefix, STAB_NOISE, a.device, cfg, keep_true=not rig)
     if a.no_tests:
         return
     if rig:
@@ -618,8 +636,11 @@ def main(argv=None):
             systems = draw(a.batch, dist)
             for c in a.contexts:
                 tag = f"test_{dist}_ctx{c}" if a.n_test == 1 else f"test_{dist}_{j}_ctx{c}"
-                write_npz(os.path.join(a.out, tag + ".npz"), a.expert, systems, sample_ics(a.batch),
-                          steps, c, 0.0, a.device, cfg)
+                ics = sample_ics(a.batch)
+                path = os.path.join(a.out, tag + ".npz")
+                if a.skip_existing and npz_ok(path):
+                    continue
+                write_npz(path, a.expert, systems, ics, steps, c, 0.0, a.device, cfg)
 
 
 if __name__ == "__main__":

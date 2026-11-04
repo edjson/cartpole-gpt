@@ -116,3 +116,25 @@ def test_rig_train_and_eval_smoke(tmp_path):
     rows = list(csv.DictReader(open(out)))
     assert len(rows) == 2 and all(float(r["rig_beq"]) == 6.0 and float(r["rig_delay"]) == 0.5 for r in rows)
     assert all(float(r["peak_abs_V"]) <= 5.0 + 1e-6 for r in rows)
+
+
+def test_skip_existing_resumes_identically(tmp_path):
+    """After a killed run (one truncated, one missing file), --skip-existing
+    leaves complete files alone and refills the rest exactly."""
+    common = ["--expert", "rig", "--batch", "3", "--steps", "40", "--device", "cpu", "--n-train", "3",
+              "--contexts", "1"]
+    full, part = tmp_path / "full", tmp_path / "part"
+    expert.main(["--out", str(full)] + common)
+    expert.main(["--out", str(part)] + common)
+    (part / "batch_1.npz").write_bytes((part / "batch_1.npz").read_bytes()[:500])    # truncated
+    os.remove(part / "batch_2.npz")                                                  # missing
+    kept = os.path.getmtime(part / "batch_0.npz")
+    expert.main(["--out", str(part), "--skip-existing"] + common)
+    assert os.path.getmtime(part / "batch_0.npz") == kept
+    for name in sorted(os.listdir(full)):
+        a, b = np.load(full / name), np.load(part / name)
+        assert np.array_equal(a["xs"], b["xs"]) and np.array_equal(a["ys"], b["ys"]), name
+    with np.load(full / "batch_0.npz") as d:
+        assert "xs_true" not in d.files and "peak_abs_x" in d.files      # training files: no true states
+    with np.load(full / "test_id_ctx1.npz") as d:
+        assert "xs_true" in d.files                                     # test files keep them
