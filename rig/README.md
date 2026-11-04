@@ -44,6 +44,29 @@ Switching models means exporting the new checkpoint into this folder, then rebui
 (`build_ort_ctrl`) and rewiring (`setup_transformer; add_transformer`): the S-function's window and
 scale are compiled in. `rig/native_onnx_block/` is written for the force model only.
 
+## Rig day
+
+Everything below can be done in one session at the rig, about 1-2 hours if nothing breaks.  The
+MATLAB scripts have not been run yet (there is no MATLAB on the dev box), so run the build and the
+two test scripts first, before touching the hardware: a compiler or header mismatch, or block IDs in
+`add_transformer.m` that do not match this copy of the Quanser model, show up there.  Running steps
+3-5 a day early with checkpoint 216696 (the committed default settings) takes 15 minutes and takes
+that risk off the day.
+
+| step | time |
+|---|---|
+| copy `rig/`, unzip ONNX Runtime next to it, `mex -setup C` if needed | 10-15 min |
+| `setup_transformer`, `build_ort_ctrl` (step 3) | 5 min |
+| `ort_latency.py`, `test_ort_ctrl`, `test_rate_lag` (steps 2, 4, 5) | 10 min |
+| `add_transformer`, inspect the wiring, `save_system` (step 6) | 10-20 min |
+| signs disarmed, first armed run at a low voltage limit (steps 7-8) | 30+ min |
+
+Bring: the `rig/` folder exported for the model being run (`export_onnx.py` writes the `.onnx` and
+its settings into it), `onnxruntime-win-x64-1.31.1.zip` (the version of the headers), and a Python
+with `numpy` and `onnxruntime` for the latency check.  Already on the rig PC: the Quanser courseware
+(`config_ip02.m`, `config_sp.m`, `SIP_ABCD_eqns.m`, `d_ip02_sip_lqr.m`, `d_swing_up.m`) and the
+quick-start model `ip02_quick_start_hardwareSuccess.slx`.
+
 ## What the rig PC needs
 
 * MATLAB, Simulink, QUARC and a C compiler set up for MEX (`mex -setup C`;
