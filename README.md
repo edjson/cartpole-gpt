@@ -2,6 +2,9 @@
 
 A minimal cart-pole stack for training a GPT controller and running it on a Quanser IP02.
 
+Built on [ebonyelsmith/transformer_control](https://github.com/ebonyelsmith/transformer_control)
+("Can Transformers Perform Low-Level Control In-Context?", Ebonye Smith et al.). See [Credits](#credits).
+
 ## Idea
 
 1. An optimizer solves swing-up and balance offline and produces expert trajectories
@@ -184,3 +187,18 @@ delay. Training keeps only trajectories that end upright with the cart inside 0.
 | `--systems id|ood` | the dataset's in- and out-of-distribution plant ranges |
 
 `docs/PORT_NOTES.md` lists what the old tree contained, what was kept, and what was dropped.
+
+## Credits
+
+This repository is a rewrite of the cart-pole part of
+[ebonyelsmith/transformer_control](https://github.com/ebonyelsmith/transformer_control), the code for
+"Can Transformers Perform Low-Level Control In-Context?" by Ebonye Smith, Aidan Andrews, Phoenix Wilson,
+Alex Frias, Ayush Pandey and Gireeja Ranade (UC Berkeley, UIUC, USC, UC Merced).
+
+- `model.py`, `train.py`, the energy + LQR expert in `expert.py` and `eval.py --incontext` are ports of
+  that code, checked for parity against it (see "Parity with the old code").
+- Checkpoint 216696 was trained with that code, retargeted at the Quanser IP02 in `current_cartpole`.
+- `tests/legacy/ref` keeps copies of its files (as modified in `current_cartpole`) as the parity reference.
+
+New here: the crocoddyl DDP expert, the realistic rig model, the Simulink / ONNX Runtime rig path and the
+cluster scripts.
