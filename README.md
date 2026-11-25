@@ -29,6 +29,7 @@ The transformer replaces the optimizer, which is what makes sim-to-real practica
 | cluster/ | Slurm scripts for the full data generation and training run (Pinnacles) |
 | tests/ | Parity tests against the frozen old code in tests/legacy/ref (commit 95c9a3d of current_cartpole) |
 | models/44fa9c62_step216696/ | The run config of the trained checkpoint (step 216696); the 175 MB .pt is a GitHub release asset, see below |
+| parity/ | MATLAB plant (quanser_plant.m) vs the old Python RK4 plant: open-loop replay check and report (parity/README.md) |
 | docs/ | PORT_SPEC.md (file contracts), PORT_NOTES.md (what changed and why), legacy Simulink block bodies |
 
 ## Quanser IP02 parameters
